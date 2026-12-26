@@ -170,6 +170,10 @@ archives = [
   "build-libpthread-kernel.py",
 ]
 
+[os_overrides."macos-27.3-26C5035r".device_tree]
+source = "device:dts/nabu-macos.dts"
+include_dirs = ["soc:dts"]
+
 [os_overrides."macos-27.3-26C5035r".adt.product.string]
 "product-soc-name" = "Snapdragon 860"
 

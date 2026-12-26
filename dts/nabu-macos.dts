@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Xiaomi Pad 5 (nabu) Phase 1 macOS 27.3 board DTS for UniXNU ADT handoff.
+// devicetree.py requires exactly one contiguous enabled memory@ node matching
+// payload.dram_size; the two contiguous upper SM8150 banks (0xc0000000+0x80000000
+// and 0x140000000+0xc0000000) form the single 5 GiB XNU-owned window.
+/dts-v1/;
+/include/ "sm8150.dtsi"
+
+/ {
+    model = "Xiaomi Pad 5";
+    compatible = "xiaomi,nabu", "qcom,sm8150";
+
+    memory@c0000000 {
+        device_type = "memory";
+        reg = <0 0xc0000000 0x1 0x40000000>;
+    };
+
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        // Firmware GOP framebuffer: 1600x2560 32bpp, rowBytes 6400.
+        framebuffer@9c000000 {
+            reg = <0 0x9c000000 0 0x1000000>;
+            no-map;
+        };
+
+        // GPU ZAP shader region (a640_zap.b02 signature region).
+        zap@98f15000 {
+            reg = <0 0x98f15000 0 0x2000>;
+            no-map;
+        };
+    };
+};
