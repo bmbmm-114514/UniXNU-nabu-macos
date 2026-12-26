@@ -157,7 +157,7 @@ index 51ab98c..814ce0d 100644
  	retab
  #else
  	ret
-@@ -2931,3 +2952,285 @@ Lpanic_lockdown_record_debug_data_done:
+@@ -2931,3 +2952,287 @@ Lpanic_lockdown_record_debug_data_done:
  //#include	"globals_asm.h"
  
  /* vim: set ts=4: */
@@ -431,6 +431,8 @@ index 51ab98c..814ce0d 100644
 +	ldp		x2, x3, [sp, #0x010]
 +	ldp		x0, x1, [sp, #0x000]
 +	add		sp, sp, #288
++	stp		x0, x1, [sp, #-16]!
++	mrs		x1, ESR_EL1
 +	b		Lel1_sp0_sync_not_sw_pac
 +1:
 +	ldp		x12, x13, [sp, #0x060]
@@ -532,7 +534,7 @@ index 4aa57b7..af2fcd0 100644
  .endm
  
  /*
-@@ -2051,12 +2086,20 @@ LEXT(fill32_nt)
+@@ -2051,12 +2086,21 @@ LEXT(fill32_nt)
  LEXT(ml_addrperm_pacga)
  	ARM64_PROLOG
  	mov    w17, #PACGA_TAG_ADDRPERM
@@ -546,14 +548,15 @@ index 4aa57b7..af2fcd0 100644
  	mov    w17, #(0x10 | PACGA_TAG_ADDRPERM)
  	/* pacga puts the output in the top 32bits */
 +#if HAS_SOFT_PAC
-+	SW_PACGA	x0, x17, x0
++	mov		x1, x0
++	SW_PACGA	x0, x17, x1
 +#else
  	pacga  x0, x17, x0
 +#endif
  	/* combine the two outputs into a 64bit value, with lowest bit set to 1 */
  	orr    x0, x16, x0, lsr #32
  	ret
-@@ -2084,16 +2127,28 @@ LEXT(ptrauth_utils_sign_blob_generic)
+@@ -2084,16 +2128,28 @@ LEXT(ptrauth_utils_sign_blob_generic)
  	// x16 is used to accumulate the signature because it is interrupt-safe
  	lsl		x16, x16, 4
  	orr		x16, x16, PACGA_TAG_BLOB
@@ -582,7 +585,7 @@ index 4aa57b7..af2fcd0 100644
  	subs	x10, x10, #0x1
  	b.ne	Lloop_rounds
  	cbz		x9, Lepilogue_cookie	// If there are no trailing bytes, skip to the epilogue
-@@ -2118,12 +2173,20 @@ Lloop_ntrailing:
+@@ -2118,12 +2174,20 @@ Lloop_ntrailing:
  	cmp		x9, x10				// Check if we're done with all bytes
  	b.ne	Lloop_ntrailing
  	orr		x16, x16, PACGA_TAG_BLOB
