@@ -29,35 +29,17 @@ include = [
 source = "device:dts/nabu.dts"
 include_dirs = ["soc:dts"]
 
-[ipsw]
-url = "https://updates.cdn-apple.com/2024FallFCS/fullrestores/062-78914/A081E8C4-D00A-4FC5-A650-A42EA1726236/iPad_10.2_17.7_21H16_Restore.ipsw"
-product = "iPad7,11"
-version = "17.7"
-build = "21H16"
-device_class = "j171ap"
-chip_id = 0x8010
-board_id = 0x1C
-security_domain = 1
-fetch = ["KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache"]
+# [ipsw], [userdata.windows], [kernel.prelink], and the 21H16 ADT identity
+# live under [os_overrides."ipados-17.7-21H16"] below so they never clobber
+# other OS profiles such as macos-27.3-26C5035r.
 
-[ipsw.sha256]
-"kernelcache.release.ipad7c" = "2c395d03d21129d79f4ad9648fe30b1dd8fc62b17f180b79976604102a4678ba"
-"DeviceTree.j171ap.im4p" = "1d5ce5ee967b98df2b0017931d3a18b77add92f8902b42b12061ab5e21fd0ebb"
-"044-17597-018.dmg.trustcache" = "7640ab0933ba6a9048b6de8cf7e1e0d4806350c5eb2ccb3bc1284b79b1499e2d"
-"044-18090-018.dmg.trustcache" = "381d0eeb39949a4ed9cbca7f89ae3442fa37e9afcaaa5f1314465b43aaa46ea4"
-
-# iPadOS windows live in a deliberately unallocated UFS range on LUN0 sda;
+# iPadOS/macOS windows live in a deliberately unallocated UFS range on LUN0 sda;
 # the GPT userdata entry belongs to Android and is not repartitioned.
-# OS window: LBA 2739968, 11718723 x 512B sectors; SystemOS window: LBA
-# 4204809, 6451200 x 512B sectors. The combined span is LBA 2739968..5011208.
+# Combined span: LBA 2739968..5011208 (4096-byte logical blocks).
 [userdata]
 first_lba = 2739968
 last_lba = 5011208
 lba_bytes = 4096
-windows = [
-  { name = "OS", component = "OS" },
-  { name = "SystemOS", component = "Cryptex1,SystemOS" },
-]
 
 [kernel]
 defconfig = "nabu_ufs_gpu_metal_defconfig"
@@ -80,25 +62,6 @@ archives = [
   "build-nabu-adreno.py",
   "build-nabu-gpu-userprobe.py",
 ]
-
-[kernel.prelink]
-tool = "kits/NativePrelink/emit_prelink.py"
-kernel = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
-kernelcache_sha256 = "f7d1952c7a21633d212eccf288e77444fff0cc86976db5de292f6819c2ffa1b2"
-slide = "-0x1360000"
-early_security_init = "com.apple.driver.AppleMobileFileIntegrity=0xfffffff005b70ae0"
-roots = [
-  "com.apple.filesystems.apfs",
-  "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
-  "com.apple.driver.AppleMobileFileIntegrity",
-  "com.apple.security.sandbox",
-  "com.apple.iokit.IOSurface",
-  "com.apple.iokit.IOMobileGraphicsFamily",
-  "com.apple.iokit.IOHIDFamily",
-  "com.apple.iokit.IOHIDEventDriverSafeBoot",
-  "com.apple.iokit.IOGPUFamily",
-]
-extra_args = ["--storage-bindings", "build/native-ufs/bindings.json"]
 
 # Boot chain: stock Xiaomi UEFI -> rEFInd -> /EFI/UniXNU/UniXNU.efi menu ->
 # /EFI/UniXNU/Drivers/DarwinBoot.efi loads Payloads/*.macho + .adt +
@@ -128,51 +91,110 @@ kernel_args = [
 ]
 
 [payload.adt]
-chip_id = "8010"
 owned_memory_size = "0x40000000"
-root_match_volume_uuid = "F577F6BD-3BB9-4864-BBDF-972FC2E94AE3"
 cpu_regs = "0,0x100"
 psci_method = "smc"
 packed_data_ramdisk = true
-ipad_identity = true
 unique_chip_id = "required"
+
+[os_overrides."ipados-17.7-21H16".ipsw]
+url = "https://updates.cdn-apple.com/2024FallFCS/fullrestores/062-78914/A081E8C4-D00A-4FC5-A650-A42EA1726236/iPad_10.2_17.7_21H16_Restore.ipsw"
+product = "iPad7,11"
+version = "17.7"
+build = "21H16"
+device_class = "j171ap"
+chip_id = 0x8010
+board_id = 0x1C
+security_domain = 1
+fetch = ["KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache"]
+
+[os_overrides."ipados-17.7-21H16".ipsw.sha256]
+"kernelcache.release.ipad7c" = "2c395d03d21129d79f4ad9648fe30b1dd8fc62b17f180b79976604102a4678ba"
+"DeviceTree.j171ap.im4p" = "1d5ce5ee967b98df2b0017931d3a18b77add92f8902b42b12061ab5e21fd0ebb"
+"044-17597-018.dmg.trustcache" = "7640ab0933ba6a9048b6de8cf7e1e0d4806350c5eb2ccb3bc1284b79b1499e2d"
+"044-18090-018.dmg.trustcache" = "381d0eeb39949a4ed9cbca7f89ae3442fa37e9afcaaa5f1314465b43aaa46ea4"
+
+[os_overrides."ipados-17.7-21H16".userdata]
+windows = [
+  { name = "OS", component = "OS" },
+  { name = "SystemOS", component = "Cryptex1,SystemOS" },
+]
+
+[os_overrides."ipados-17.7-21H16".kernel.prelink]
+tool = "kits/NativePrelink/emit_prelink.py"
+kernel = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
+kernelcache_sha256 = "f7d1952c7a21633d212eccf288e77444fff0cc86976db5de292f6819c2ffa1b2"
+slide = "-0x1360000"
+early_security_init = "com.apple.driver.AppleMobileFileIntegrity=0xfffffff005b70ae0"
+roots = [
+  "com.apple.filesystems.apfs",
+  "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
+  "com.apple.driver.AppleMobileFileIntegrity",
+  "com.apple.security.sandbox",
+  "com.apple.iokit.IOSurface",
+  "com.apple.iokit.IOMobileGraphicsFamily",
+  "com.apple.iokit.IOHIDFamily",
+  "com.apple.iokit.IOHIDEventDriverSafeBoot",
+  "com.apple.iokit.IOGPUFamily",
+]
+extra_args = ["--storage-bindings", "build/native-ufs/bindings.json"]
+
+[os_overrides."ipados-17.7-21H16".payload.adt]
+chip_id = "8010"
+root_match_volume_uuid = "F577F6BD-3BB9-4864-BBDF-972FC2E94AE3"
+ipad_identity = true
 
 [package.defconfig]
 "macos-27.3-26C5035r" = "nabu_macos_4k_defconfig"
 
-["os_overrides"."macos-27.3-26C5035r"."kernel"]
-"defconfig" = "nabu_macos_4k_defconfig"
-"config_fragments" = ["arch:configs/common.config", "os:configs/macos.config"]
-"patch_series" = ["arch:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu-macos27/series"]
-"archives" = [
+# Phase 1 macOS 27.3 (26C5035r) arm64e 4K-page + ARMv8.2 Software PAC bootstrap:
+# inherits [ipsw], [kernel.prelink], [userdata.windows], and root_match_volume_uuid
+# directly from UniXNU profiles/os/macos-27.3-26C5035r/profile.toml.
+[os_overrides."macos-27.3-26C5035r".components]
+include = [
+  "ArmDTPlatform",
+  "ArmCpu",
+  "DarwinBoot",
+  "XnuPrelink",
+]
+
+[os_overrides."macos-27.3-26C5035r".kernel]
+defconfig = "nabu_macos_4k_defconfig"
+config_fragments = ["arch:configs/common.config", "os:configs/macos.config"]
+patch_series = ["arch:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu-macos27/series"]
+archives = [
   "build-corecrypto-14.py",
   "build-corecrypto-14.py --namespace",
   "component:ArmDTPlatform",
   "component:ArmCpu",
   "build-libpthread-kernel.py",
-  "component:ShengUfs",
-  "component:RamBlock",
-  "component:AppleKeyStoreState",
-  "build-gop-legacy-display-27.py",
 ]
 
-["os_overrides"."macos-27.3-26C5035r"."kernel"."embedded_components"]
-"SoftwareAES" = "build-gop-legacy-display-27.py"
+[os_overrides."macos-27.3-26C5035r".adt.product.string]
+"product-soc-name" = "Snapdragon 860"
 
-["os_overrides"."macos-27.3-26C5035r"."payload"]
-"size_mib" = 256
-"kernel_args" = [
+[os_overrides."macos-27.3-26C5035r".adt.defaults.u32]
+"sleep-disabled" = 1
+"vmm-present" = 1
+"kern.maxvnodes" = 32768
+
+[os_overrides."macos-27.3-26C5035r".adt.chosen.u32]
+"kernel-ctrr-to-be-enabled" = 0
+
+[os_overrides."macos-27.3-26C5035r".payload]
+size_mib = 256
+title = "Nabu macOS 27.3 (SW-PAC bring-up)"
+kernel_args = [
   "-v", "serial=3", "debug=0x14e", "cpus=8",
   "kt_fixed_zones=120", "-no_slto_panic",
   "use_contiguous_hint=0",
-  "native-ufs-root=1",
-  "offline-legacy-register=1", "offline-legacy-gop=1",
-  "offline-legacy-unit-scale=2", "offline-legacy-pm=1",
-  "offline-legacy-validate=1", "offline-legacy-transfer=1",
-  "offline-legacy-phase=4",
-  "offline-key-events=1", "aks=1",
   "armcpu-self-ipi=1", "timebase-hz=19200000",
 ]
 
-["os_overrides"."macos-27.3-26C5035r"]
-"remove" = ["payload.install", "payload.root_policies", "payload.runtime"]
+[os_overrides."macos-27.3-26C5035r".payload.adt]
+# T6050 (Mac17,11) identity; root_match_volume_uuid comes from macos-27.3-26C5035r/profile.toml.
+chip_id = "6050"
+owned_memory_size = "0x140000000"
+
+[os_overrides."macos-27.3-26C5035r"]
+remove = ["payload.install", "payload.root_policies", "payload.runtime"]
