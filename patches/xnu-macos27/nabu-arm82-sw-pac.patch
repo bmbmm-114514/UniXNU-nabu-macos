@@ -157,7 +157,7 @@ index 51ab98c..814ce0d 100644
  	retab
  #else
  	ret
-@@ -2931,3 +2952,287 @@ Lpanic_lockdown_record_debug_data_done:
+@@ -2931,3 +2952,441 @@ Lpanic_lockdown_record_debug_data_done:
  //#include	"globals_asm.h"
  
  /* vim: set ts=4: */
@@ -345,7 +345,7 @@ index 51ab98c..814ce0d 100644
 +	movk	w12, #0x0400
 +	and		w13, w9, w11
 +	cmp		w13, w12
-+	b.ne	Lsw_pac_el1_not_pac
++	b.ne	Lsw_pac_el1_chk_v83
 +	ubfx	w11, w9, #5, #5					// rn (31 = SP)
 +	/* Refuse SP_EL1 writeback inside the SP_EL1 handler; let C path report it */
 +	tbz		w9, #11, 1f
@@ -379,6 +379,84 @@ index 51ab98c..814ce0d 100644
 +	cmp		w12, #31
 +	b.eq	Lsw_pac_el1_adv4
 +	str		x15, [sp, x12, lsl #3]
++	b		Lsw_pac_el1_adv4
++
++Lsw_pac_el1_chk_v83:
++	/* 6. MSR DIT, #imm : (insn & 0xFFFFF0FF) == 0xD503405F -> NOP */
++	movz	w11, #0xFFFF, lsl #16
++	movk	w11, #0xF0FF
++	movz	w12, #0xD503, lsl #16
++	movk	w12, #0x405F
++	and		w13, w9, w11
++	cmp		w13, w12
++	b.eq	Lsw_pac_el1_adv4
++
++	/* 7. SB (0xD50330FF) -> dsb sy; isb */
++	movz	w12, #0xD503, lsl #16
++	movk	w12, #0x30FF
++	cmp		w9, w12
++	b.ne	Lsw_pac_el1_chk_sys
++	dsb		sy
++	isb
++	b		Lsw_pac_el1_adv4
++
++Lsw_pac_el1_chk_sys:
++	/* 8. MRS/MSR Xt, DIT (0xD51B42A0/0xD53B42A0) & S3_5_C15_C2_6 (0xD51DF2C0/0xD53DF2C0) -> RAZ/WI */
++	movz	w11, #0xFFDF, lsl #16
++	movk	w11, #0xFFE0
++	and		w13, w9, w11
++	movz	w12, #0xD51B, lsl #16
++	movk	w12, #0x42A0
++	cmp		w13, w12
++	b.eq	1f
++	movz	w12, #0xD51D, lsl #16
++	movk	w12, #0xF2C0
++	cmp		w13, w12
++	b.ne	Lsw_pac_el1_chk_packey
++1:
++	tbz		w9, #21, Lsw_pac_el1_adv4		// bit 21 = 0 for MSR (WI)
++	and		w12, w9, #0x1F					// rt
++	cmp		w12, #31
++	b.eq	Lsw_pac_el1_adv4
++	str		xzr, [sp, x12, lsl #3]
++	b		Lsw_pac_el1_adv4
++
++Lsw_pac_el1_chk_packey:
++	/* 9. MRS Xt, APIA/APIB/APDA/APDB/APGA Key EL1 -> RAZ */
++	movz	w11, #0xFFFF, lsl #16
++	movk	w11, #0xFF80
++	and		w13, w9, w11
++	movz	w12, #0xD538, lsl #16
++	movk	w12, #0x2100
++	cmp		w13, w12
++	b.eq	1f
++	movk	w12, #0x2200
++	cmp		w13, w12
++	b.eq	1f
++	movk	w11, #0xFFC0
++	and		w13, w9, w11
++	movk	w12, #0x2300
++	cmp		w13, w12
++	b.ne	Lsw_pac_el1_chk_sha3
++1:
++	and		w12, w9, #0x1F
++	cmp		w12, #31
++	b.eq	Lsw_pac_el1_adv4
++	str		xzr, [sp, x12, lsl #3]
++	b		Lsw_pac_el1_adv4
++
++Lsw_pac_el1_chk_sha3:
++	/* 10. FEAT_SHA3 EOR3.16B / BCAX.16B : (insn & 0xFFC08000) == 0xCE000000 */
++	movz	w11, #0xFFC0, lsl #16
++	movk	w11, #0x8000
++	movz	w12, #0xCE00, lsl #16
++	and		w13, w9, w11
++	cmp		w13, w12
++	b.ne	Lsw_pac_el1_not_pac
++	mov		w0, w9
++	bl		EXT(arm82_sw_emul_eor3_bcax)
++	cbz		w0, Lsw_pac_el1_not_pac
++	ldr		x10, [sp, #0x108]				// reload saved ELR_EL1
 +
 +Lsw_pac_el1_adv4:
 +	add		x12, x10, #4
@@ -444,7 +522,111 @@ index 51ab98c..814ce0d 100644
 +	ldp		x0, x1, [sp, #0x000]
 +	add		sp, sp, #288
 +	b		Lel1_sp1_sync_not_sw_pac
++
++/*
++ * Pure ARMv8.0 helper to emulate FEAT_SHA3 EOR3.16B / BCAX.16B on live NEON
++ * registers q0..q31. Returns 1 on success, 0 if FP/SIMD is disabled.
++ * Clobbers only caller-saved GPRs x0..x10.
++ */
++	.text
++	.align 2
++	.globl EXT(arm82_sw_emul_eor3_bcax)
++LEXT(arm82_sw_emul_eor3_bcax)
++	ARM64_PROLOG
++	mrs		x1, CPACR_EL1
++	tbz		x1, #20, 9f
++	sub		sp, sp, #512
++	stp		q0,  q1,  [sp, #0x000]
++	stp		q2,  q3,  [sp, #0x020]
++	stp		q4,  q5,  [sp, #0x040]
++	stp		q6,  q7,  [sp, #0x060]
++	stp		q8,  q9,  [sp, #0x080]
++	stp		q10, q11, [sp, #0x0A0]
++	stp		q12, q13, [sp, #0x0C0]
++	stp		q14, q15, [sp, #0x0E0]
++	stp		q16, q17, [sp, #0x100]
++	stp		q18, q19, [sp, #0x120]
++	stp		q20, q21, [sp, #0x140]
++	stp		q22, q23, [sp, #0x160]
++	stp		q24, q25, [sp, #0x180]
++	stp		q26, q27, [sp, #0x1A0]
++	stp		q28, q29, [sp, #0x1C0]
++	stp		q30, q31, [sp, #0x1E0]
++	and		w1, w0, #0x1F					// rd
++	ubfx	w2, w0, #5, #5					// rn
++	ubfx	w3, w0, #16, #5					// rm
++	ubfx	w4, w0, #10, #5					// ra
++	add		x1, sp, x1, lsl #4
++	add		x2, sp, x2, lsl #4
++	add		x3, sp, x3, lsl #4
++	add		x4, sp, x4, lsl #4
++	ldp		x5, x6, [x2]
++	ldp		x7, x8, [x3]
++	ldp		x9, x10, [x4]
++	tbnz	w0, #21, 1f						// bit 21: 0 = EOR3, 1 = BCAX
++	eor		x5, x5, x7
++	eor		x5, x5, x9
++	eor		x6, x6, x8
++	eor		x6, x6, x10
++	b		2f
++1:
++	bic		x7, x7, x9
++	eor		x5, x5, x7
++	bic		x8, x8, x10
++	eor		x6, x6, x8
++2:
++	stp		x5, x6, [x1]
++	ldp		q0,  q1,  [sp, #0x000]
++	ldp		q2,  q3,  [sp, #0x020]
++	ldp		q4,  q5,  [sp, #0x040]
++	ldp		q6,  q7,  [sp, #0x060]
++	ldp		q8,  q9,  [sp, #0x080]
++	ldp		q10, q11, [sp, #0x0A0]
++	ldp		q12, q13, [sp, #0x0C0]
++	ldp		q14, q15, [sp, #0x0E0]
++	ldp		q16, q17, [sp, #0x100]
++	ldp		q18, q19, [sp, #0x120]
++	ldp		q20, q21, [sp, #0x140]
++	ldp		q22, q23, [sp, #0x160]
++	ldp		q24, q25, [sp, #0x180]
++	ldp		q26, q27, [sp, #0x1A0]
++	ldp		q28, q29, [sp, #0x1C0]
++	ldp		q30, q31, [sp, #0x1E0]
++	add		sp, sp, #512
++	mov		w0, #1
++	ret
++9:
++	mov		w0, #0
++	ret
 +#endif /* HAS_SOFT_PAC */
+diff --git a/osfmk/arm64/machine_routines_asm.h b/osfmk/arm64/machine_routines_asm.h
+index 89b0e4c..f1d2a7e 100644
+--- a/osfmk/arm64/machine_routines_asm.h
++++ b/osfmk/arm64/machine_routines_asm.h
+@@ -130,7 +130,7 @@
+  * diversifier (input): The diversifier constant to blend with \address.
+  */
+ .macro AUTDA_DIVERSIFIED value, address, diversifier
+-#if __has_feature(ptrauth_calls)
++#if __has_feature(ptrauth_calls) && !HAS_SOFT_PAC
+ 	/* Blend */
+ 	movk		\address, \diversifier, lsl #48
+ 	autda		\value, \address
+@@ -142,6 +142,14 @@
+ 	brk		#BRK_AUTDA_FAILURE
+ Lautda_ok_\@:
+ #endif /* !__ARM_ARCH_8_6__ */
++#elif __has_feature(ptrauth_calls) && HAS_SOFT_PAC
++	/* Canonicalize data pointer without trapping on ARMv8.2 (preserves ELR_EL1/ESR_EL1). */
++	tbz		\value, #55, Lautda_sw_user_\@
++	orr		\value, \value, #0xFF00000000000000
++	b		Lautda_sw_done_\@
++Lautda_sw_user_\@:
++	and		\value, \value, #0xFF00FFFFFFFFFFFF
++Lautda_sw_done_\@:
+ #endif /* __has_feature(ptrauth_calls) */
+ .endmacro
+ 
 diff --git a/osfmk/arm64/machine_routines_asm.s b/osfmk/arm64/machine_routines_asm.s
 index 4aa57b7..af2fcd0 100644
 --- a/osfmk/arm64/machine_routines_asm.s
@@ -626,7 +808,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 index c61d7c2..bd5807d 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -1276,6 +1276,106 @@ handle_uncategorized(arm_saved_state_t *state)
+@@ -1276,6 +1276,143 @@ handle_uncategorized(arm_saved_state_t *state)
  
  	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
  
@@ -719,6 +901,43 @@ index c61d7c2..bd5807d 100644
 +					SW_PAC_SET(rn, addr, true);
 +				}
 +				SW_PAC_SET(rt, val, false);
++				ss64->pc = pc + 4;
++				return;
++			}
++		}
++		/* 6. MSR DIT, #imm -> NOP */
++		if ((insn & 0xFFFFF0FFU) == 0xD503405FU) {
++			ss64->pc = pc + 4;
++			return;
++		}
++		/* 7. SB (0xD50330FF) -> dsb sy; isb */
++		if (insn == 0xD50330FFU) {
++			__asm__ volatile("dsb sy; isb" ::: "memory");
++			ss64->pc = pc + 4;
++			return;
++		}
++		/* 8. MRS/MSR Xt, DIT & S3_5_C15_C2_6 -> RAZ/WI */
++		if (((insn & 0xFFDFFFE0U) == 0xD51B42A0U) ||
++		    (is_kern && (insn & 0xFFDFFFE0U) == 0xD51DF2C0U)) {
++			if ((insn & 0x00200000U) != 0) {
++				SW_PAC_SET(insn & 0x1FU, 0ULL, false);
++			}
++			ss64->pc = pc + 4;
++			return;
++		}
++		/* 9. MRS Xt, APIA/APIB/APDA/APDB/APGA Key EL1 -> RAZ */
++		if (is_kern &&
++		    (((insn & 0xFFFFFF80U) == 0xD5382100U) ||
++		     ((insn & 0xFFFFFF80U) == 0xD5382200U) ||
++		     ((insn & 0xFFFFFFC0U) == 0xD5382300U))) {
++			SW_PAC_SET(insn & 0x1FU, 0ULL, false);
++			ss64->pc = pc + 4;
++			return;
++		}
++		/* 10. FEAT_SHA3 EOR3.16B / BCAX.16B */
++		if ((insn & 0xFFC08000U) == 0xCE000000U) {
++			extern int arm82_sw_emul_eor3_bcax(uint32_t);
++			if (arm82_sw_emul_eor3_bcax(insn)) {
 +				ss64->pc = pc + 4;
 +				return;
 +			}
