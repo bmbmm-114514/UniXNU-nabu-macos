@@ -32,4 +32,12 @@
             no-map;
         };
     };
+    soc {
+        // Cover GCC (0x00100000), UFS (0x01d84000), apps_smmu (0x15000000), and GIC (0x17a00000).
+        ranges = <0 0 0 0 0 0x20000000>;
+    };
 };
+
+&ufs { status = "okay"; };
+&ufs_smmu { status = "okay"; };
+&gcc { status = "okay"; };

@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""Build the arm64e SM8150 (nabu) source UFS + VerifiedRoot + RamBlock archive for macOS 27.3.
+
+Reuses UniXNU's upstream IOStorageFamily, ShengUfs (31f953f4), RamBlock (847e7207),
+and VerifiedRoot (974f043d), applying clean SM8150 board adaptations:
+  - Compatible: qcom,sm8150-ufshc / qcom,ufshc
+  - GCC UFS offsets: SM8150 (gcc-sm8150.c; no separate memphy GDSC at 0x9e000)
+  - SMMUv2: apps_smmu@0x15000000 size 0x100000, stream ID 0x300, firmware bypass reuse
+  - GPT target partition: "macos" (leaves Googlebook OS "userdata" untouched)
+  - Read-only during bring-up (storeMode() = 0, logMode() = 0)
+  - Deferred metaclass registration with pure-assembly fallback when llvm-objcopy is absent.
+"""
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+
+
+def load_helper(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def replace_exact(text, old, new, label, count=1):
+    actual = text.count(old)
+    if actual != count:
+        raise SystemExit(f'{label}: expected {count} occurrence(s) of anchor, found {actual}: {old[:80]!r}')
+    return text.replace(old, new)
+
+
+SM8150_GCC_UFS_H = """// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SM8150 (nabu) GCC registers used by UFS, from Linux gcc-sm8150.c. Read-only.
+#ifndef NATIVE_UFS_GCC_UFS_H
+#define NATIVE_UFS_GCC_UFS_H
+
+#define GCC_BASE                       0x00100000ULL
+#define UFS_HC_BASE                    0x01d84000ULL
+#define UFS_HC_SIZE                    0x3000ULL
+
+#define GCC_UFS_PHY_GDSCR              0x77004
+#define GCC_UFS_PHY_AXI_ENABLE         0x77010
+#define GCC_UFS_PHY_AHB_ENABLE         0x77014
+#define GCC_UFS_PHY_TX_SYMBOL0_ENABLE  0x77018
+#define GCC_UFS_PHY_RX_SYMBOL0_ENABLE  0x7701c
+#define GCC_UFS_PHY_UNIPRO_CORE_ENABLE 0x77058
+#define GCC_UFS_PHY_ICE_CORE_ENABLE    0x7705c
+#define GCC_UFS_PHY_PHY_AUX_ENABLE     0x77090
+#define GCC_UFS_PHY_RX_SYMBOL1_ENABLE  0x770ac
+#define GCC_AGGRE_UFS_PHY_AXI_ENABLE   0x770c0
+
+#define GCC_UFS_BRANCH_ENABLE_BIT      0x1U
+#endif
+"""
+
+
+def patch_sm8150_ufs(src_dir):
+    """Apply SM8150 (nabu) hardware constants and GPT partition 'macos' targeting."""
+    # 1. GccUfs.h -> SM8150 offsets
+    (src_dir / 'GccUfs.h').write_text(SM8150_GCC_UFS_H, encoding='utf-8')
+
+    # 2. SmmuTakeover.h -> 0x100000 SMMU window + firmware bypass bank reuse for SM8150
+    smmu_path = src_dir / 'SmmuTakeover.h'
+    smmu = smmu_path.read_text(encoding='utf-8')
+    smmu = replace_exact(
+        smmu,
+        '(p.pages + banks) * 4096 > 0xd0000',
+        '(p.pages + banks) * 4096 > 0x100000',
+        'SmmuTakeover.h map size',
+    )
+    smmu = replace_exact(
+        smmu,
+        'const bool leftover = p.reuse && (sctlr || read(0x1000 + 4 * p.bank) != 0x10000 || (read(0x1800 + 4 * p.bank) & ~1U));',
+        'const uint32_t cbar = read(0x1000 + 4 * p.bank), cba2r = read(0x1800 + 4 * p.bank);\n'
+        '  const bool bypassReuse = !(sctlr & 1U) && (((cbar >> 16) & 3U) == 1U) && (cba2r & 1U);\n'
+        '  const bool leftover = p.reuse && !bypassReuse;',
+        'SmmuTakeover.h bypass reuse',
+    )
+    smmu = replace_exact(
+        smmu,
+        '  UfsSmmuPlan first = planUfsSmmuBank(stream, dma, bytes, read, startFromTop);\n'
+        '  if (!first.error) return first;\n',
+        '  UfsSmmuPlan first = planUfsSmmuBank(stream, dma, bytes, read, startFromTop);\n'
+        '  if (!first.error) return first;\n'
+        '  // SM8150 firmware can place stream 0x300 on a lower bank below the top search window.\n'
+        '  if (!__builtin_strcmp(first.error, "conflicting UFS stream mapping") &&\n'
+        '      (first.smr & 0x80000000U) && !((first.smr >> 16) & 0x7fffU) &&\n'
+        '      ((first.s2cr >> 16) & 3U) == 0) {\n'
+        '    unsigned banks = read(0x24) & 255U;\n'
+        '    unsigned existingBank = first.s2cr & 255U;\n'
+        '    if (existingBank > 0 && existingBank < banks) {\n'
+        '      UfsSmmuPlan existing = planUfsSmmuBank(stream, dma, bytes, read, banks - 1 - existingBank);\n'
+        '      if (!existing.error) return existing;\n'
+        '    }\n'
+        '  }\n',
+        'SmmuTakeover.h existing bank lookup',
+    )
+    smmu_path.write_text(smmu, encoding='utf-8')
+
+    # 3. RootLayout.h -> target GPT partition "macos" and log discovered GPT partitions
+    layout_path = src_dir / 'RootLayout.h'
+    layout = layout_path.read_text(encoding='utf-8')
+    layout = replace_exact(
+        layout,
+        'static const char wanted[] = "userdata";',
+        'static const char wanted[] = "macos";',
+        'RootLayout.h target partition',
+    )
+    layout = replace_exact(
+        layout,
+        '    bool match = true;\n'
+        '    for (unsigned c = 0; c < sizeof (wanted); c++) {',
+        '    char pname[37];\n'
+        '    unsigned plen = 0;\n'
+        '    for (; plen < 36; ++plen) {\n'
+        '      uint16_t ch = uint16_t (entry[56 + 2 * plen]) | (uint16_t (entry[57 + 2 * plen]) << 8);\n'
+        '      if (!ch) break;\n'
+        '      pname[plen] = (ch >= 0x20 && ch <= 0x7e) ? static_cast<char> (ch) : \'?\';\n'
+        '    }\n'
+        '    pname[plen] = 0;\n'
+        '    if (!strcmp (pname, "esp") || !strcmp (pname, "macos") || !strcmp (pname, "userdata") || index >= 28) {\n'
+        '      IOLog ("NativeUfs: GPT[%u] name=%s lba=%llu..%llu (%llu MiB)\\n",\n'
+        '             index, pname, static_cast<unsigned long long> (entryFirst),\n'
+        '             static_cast<unsigned long long> (entryLast),\n'
+        '             static_cast<unsigned long long> (((entryLast - entryFirst + 1) * 4096ULL) >> 20));\n'
+        '    }\n'
+        '    bool match = true;\n'
+        '    for (unsigned c = 0; c < sizeof (wanted); c++) {',
+        'RootLayout.h GPT logging',
+    )
+    layout = replace_exact(
+        layout,
+        '*why = "no userdata partition";',
+        '*why = "no macos partition";',
+        'RootLayout.h missing partition error',
+    )
+    layout_path.write_text(layout, encoding='utf-8')
+
+    # 4. NativeUfs.cpp -> SM8150 compatible, stream 0x300, SMMU 0x100000, no 0x9e000, read-only, bring-up log
+    cpp_path = src_dir / 'NativeUfs.cpp'
+    cpp = cpp_path.read_text(encoding='utf-8')
+    cpp = replace_exact(
+        cpp,
+        'match = text && contains (text, data->getLength (), "qcom,sm8550-ufshc");',
+        'match = text && (contains (text, data->getLength (), "qcom,sm8150-ufshc") ||\n'
+        '                     contains (text, data->getLength (), "qcom,ufshc"));',
+        'NativeUfs.cpp compatible data',
+    )
+    cpp = replace_exact(
+        cpp,
+        'match = text && contains (text, string->getLength (), "qcom,sm8550-ufshc");',
+        'match = text && (contains (text, string->getLength (), "qcom,sm8150-ufshc") ||\n'
+        '                     contains (text, string->getLength (), "qcom,ufshc"));',
+        'NativeUfs.cpp compatible string',
+    )
+    cpp = replace_exact(
+        cpp,
+        '  OSSharedPtr<IOMemoryMap> gccMap, memPhyMap, hcMap;\n'
+        '  uintptr_t gcc = mapPhys (GCC_BASE + 0x77000, 0x1000, gccMap);\n'
+        '  uintptr_t memPhy = mapPhys (GCC_BASE + 0x9e000, 0x1000, memPhyMap);\n'
+        '  if (!gcc || !memPhy) {\n'
+        '    panic ("NATIVE_UFS inspect: GCC map failed gcc=%p memphy=%p", (void *) gcc, (void *) memPhy);\n'
+        '  }',
+        '  OSSharedPtr<IOMemoryMap> gccMap, hcMap;\n'
+        '  uintptr_t gcc = mapPhys (GCC_BASE + 0x77000, 0x1000, gccMap);\n'
+        '  if (!gcc) {\n'
+        '    panic ("NATIVE_UFS inspect: GCC map failed gcc=%p", (void *) gcc);\n'
+        '  }',
+        'NativeUfs.cpp inspect gccMap',
+    )
+    cpp = replace_exact(
+        cpp,
+        '  uint32_t memGdsc = read32 (memPhy, 0);',
+        '  uint32_t memGdsc = 0;',
+        'NativeUfs.cpp inspect memGdsc',
+    )
+    # Replace all 0xd0000 SMMU window sizes with 0x100000 (without touching 0xd0000000ULL ATOS probe addr)
+    cpp = replace_exact(cpp, '0xd0000,', '0x100000,', 'NativeUfs.cpp SMMU mapPhys size', count=2)
+    cpp = replace_exact(cpp, '> 0xd0000)', '> 0x100000)', 'NativeUfs.cpp SMMU cb geometry size', count=1)
+    cpp = replace_exact(cpp, '<= 0xd0000)', '<= 0x100000)', 'NativeUfs.cpp SMMU extra bank size', count=1)
+    # Replace SM8550 stream ID 0x60 with SM8150 stream ID 0x300
+    cpp = replace_exact(cpp, 'smmuBypassStream (0x60,', 'smmuBypassStream (0x300,', 'NativeUfs.cpp stream ID', count=2)
+    cpp = replace_exact(cpp, '(smr ^ 0x60U)', '(smr ^ 0x300U)', 'NativeUfs.cpp inspectSmmu stream ID', count=1)
+    # Keep write windows closed (strictly read-only on nabu during Phase 2A)
+    cpp = replace_exact(
+        cpp,
+        'static unsigned storeMode (void)\n'
+        '{\n'
+        '  static int cached = -1;\n'
+        '  if (cached < 0) {\n'
+        '    uint32_t value = 0;\n'
+        '    if (!PE_parse_boot_argn ("data-persist", &value, sizeof (value)) || value > 2) value = 0;\n'
+        '    cached = static_cast<int> (value);\n'
+        '  }\n'
+        '  return static_cast<unsigned> (cached);\n'
+        '}',
+        'static unsigned storeMode (void) { return 0; }',
+        'NativeUfs.cpp storeMode read-only',
+    )
+    cpp = replace_exact(
+        cpp,
+        'static unsigned logMode (void)\n'
+        '{\n'
+        '  static int cached = -1;\n'
+        '  if (cached < 0) {\n'
+        '    uint32_t value = 0;\n'
+        '    if (!PE_parse_boot_argn ("log", &value, sizeof (value)) || value > 1) value = 0;\n'
+        '    cached = static_cast<int> (value);\n'
+        '  }\n'
+        '  return static_cast<unsigned> (cached);\n'
+        '}',
+        'static unsigned logMode (void) { return 0; }',
+        'NativeUfs.cpp logMode read-only',
+    )
+    # Log SM8150 host bring-up summary + LUN 0 capacity
+    cpp = replace_exact(
+        cpp,
+        '      hostEnableInterrupt ();\n'
+        '      hostConfigureAutoHibern8 ();\n'
+        '      hostConfigureWriteBooster ();\n'
+        '      return true;',
+        '      hostEnableInterrupt ();\n'
+        '      hostConfigureAutoHibern8 ();\n'
+        '      hostConfigureWriteBooster ();\n'
+        '      IOLog ("NativeUfs: SM8150 host ready cap=%08x ver=%08x hcs=%08x slots=%u smmu_bank=%u smmu_slot=%u coherent=%d irq_mode=%u\\n",\n'
+        '             read32 (gHost.hc, 0x00), read32 (gHost.hc, 0x08), read32 (gHost.hc, 0x30),\n'
+        '             native_ufs_slots, gUfsSmmuBank, gRootDiagnostic.smmuSlot,\n'
+        '             static_cast<int> (gUfsCoherentProbed), native_ufs_irq_mode);\n'
+        '      return true;',
+        'NativeUfs.cpp host ready log',
+    )
+    cpp = replace_exact(
+        cpp,
+        'IOLog ("NativeUfs: no valid root manifest in userdata (status %u, magic %08x %08x)\\n",',
+        'IOLog ("NativeUfs: no valid root manifest in macos (status %u, magic %08x %08x, lba %llu..%llu)\\n",\n'
+        '           layout->manifestStatus, layout->magic0, layout->magic1,\n'
+        '           static_cast<unsigned long long> (layout->userdataFirst),\n'
+        '           static_cast<unsigned long long> (layout->userdataLast));\n'
+        '    if (false) IOLog ("%u %x %x",',
+        'NativeUfs.cpp macos manifest log',
+    )
+    cpp_path.write_text(cpp, encoding='utf-8')
+
+
+def find_objcopy():
+    extra = ('/opt/homebrew/opt/llvm/bin', '/opt/homebrew/opt/lld/bin',
+             '/usr/local/opt/llvm/bin', '/usr/local/opt/lld/bin')
+    return shutil.which('llvm-objcopy') or shutil.which('llvm-objcopy', path=os.pathsep.join(extra))
+
+
+def compile_late_object(command, cwd, source, output, objcopy):
+    """Compile a C++ source into a late-registered object (no __mod_init_func, globalized init symbol)."""
+    late = output.with_suffix('.late.o')
+    init_sym = f'__GLOBAL__sub_I_{source.name}'
+    if objcopy:
+        res = subprocess.run(command, cwd=cwd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        output.with_suffix('.log').write_text(res.stdout, encoding='utf-8')
+        if res.returncode:
+            raise SystemExit(res.stdout[-6000:])
+        subprocess.run([objcopy, '--remove-section=__DATA,__mod_init_func',
+                        f'--globalize-symbol={init_sym}', str(output), str(late)], check=True)
+        return late
+
+    # Fallback when llvm-objcopy is unavailable (e.g. macos-26-intel without Homebrew LLVM):
+    # emit assembly (-S), strip __DATA,__mod_init_func, add .globl _<init_sym>, and assemble (-c).
+    asm = output.with_suffix('.s')
+    asm_cmd = []
+    i = 0
+    while i < len(command):
+        if command[i] == '-c':
+            asm_cmd.append('-S')
+        elif command[i] == '-o':
+            asm_cmd.extend(['-o', str(asm)])
+            i += 1
+        else:
+            asm_cmd.append(command[i])
+        i += 1
+    res = subprocess.run(asm_cmd, cwd=cwd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    output.with_suffix('.log').write_text(res.stdout, encoding='utf-8')
+    if res.returncode:
+        raise SystemExit(res.stdout[-6000:])
+
+    label = f'_{init_sym}:'
+    lines = asm.read_text(encoding='utf-8').splitlines()
+    out_lines = []
+    skip_mod_init = False
+    globalized = False
+    stripped = False
+    for line in lines:
+        s = line.strip()
+        if s.startswith('.section') and '__mod_init_func' in s:
+            skip_mod_init = True
+            stripped = True
+            continue
+        if skip_mod_init:
+            if s.startswith('.section') or s.startswith('.subsections_via_symbols') or s.startswith('.text'):
+                skip_mod_init = False
+            else:
+                continue
+        if s == label:
+            out_lines.append(f'\t.globl\t_{init_sym}')
+            globalized = True
+        out_lines.append(line)
+    if not globalized:
+        raise SystemExit(f'{asm}: failed to locate {label} for late metaclass globalization')
+    if not stripped:
+        raise SystemExit(f'{asm}: failed to locate __DATA,__mod_init_func section')
+    asm.write_text('\n'.join(out_lines) + '\n', encoding='utf-8')
+
+    # Assemble using the same compiler driver and target flags
+    as_cmd = [command[0]]
+    for i, tok in enumerate(command[1:], 1):
+        if tok in ('-target', '-arch', '-isysroot'):
+            as_cmd.extend([tok, command[i + 1]])
+        elif tok.startswith(('-miphoneos-version-min=', '-mmacosx-version-min=', '-march=')):
+            as_cmd.append(tok)
+    as_cmd.extend(['-c', str(asm), '-o', str(late)])
+    res2 = subprocess.run(as_cmd, cwd=cwd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if res2.returncode:
+        raise SystemExit(res2.stdout[-4000:])
+    return late
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--tree', type=Path, default=Path.cwd())
+    parser.add_argument('--device', type=Path)
+    args = parser.parse_args()
+
+    tree = args.tree.resolve()
+    device = (args.device or Path(os.environ['UNIXNU_DEVICE'])).resolve()
+    sys.path.insert(0, str(tree / 'scripts'))
+
+    build_id = os.environ.get('UNIXNU_IPSW_BUILD')
+    if not build_id:
+        parser.error('UNIXNU_IPSW_BUILD is not set; run through unixnu build kernel')
+    if os.environ.get('UNIXNU_XNU_ARCH', 'arm64e') != 'arm64e':
+        parser.error('This builder requires an arm64e OS profile')
+
+    build = load_helper('source_compile', tree / 'scripts/build-sheng-source-drivers.py')
+    headers = load_helper('source_headers', tree / 'scripts/prepare-storage-headers.py')
+    target = load_helper('source_target', tree / 'scripts/kernel_target.py')
+
+    storage = (tree / 'refer/IOStorageFamily').resolve()
+    out = tree / 'build/nabu-source-storage'
+    out.mkdir(parents=True, exist_ok=True)
+    header_report = headers.prepare(storage, '7edb88fbae296fb7c8ce2f64e115e116e566d51c', out / 'headers')
+
+    # Locate signed policy headers (local build/verified-root-<build> or device scripts/policies/<os_profile>)
+    policies = tree / f'build/verified-root-{build_id}'
+    if not policies.is_dir():
+        os_profile_env = os.environ.get('UNIXNU_OS_PROFILE')
+        os_profile = Path(os_profile_env).parent.name if os_profile_env else 'macos-27.3-26C5035r'
+        for base in (tree, device):
+            cand = base / 'scripts/policies' / os_profile
+            if (cand / 'OS/trusted-key.bin').is_file():
+                policies = cand
+                break
+        else:
+            parser.error(f'no policy directory found for {os_profile}')
+
+    tables_in_userdata = os.environ.get('XNU_SOURCE_STORAGE_TABLES', '') == 'userdata'
+    default_policies = 'OS,SystemOS,App' if (policies / 'App').is_dir() else 'OS,SystemOS'
+    selected = [n.strip() for n in os.environ.get('XNU_SOURCE_STORAGE_POLICIES', default_policies).split(',')
+                if n.strip() in ('OS', 'SystemOS', 'App')]
+    key = (policies / f'{selected[0]}/trusted-key.bin').read_bytes()
+    if len(key) != 395 or any(key != (policies / f'{n}/trusted-key.bin').read_bytes() for n in selected):
+        parser.error('All selected policies must share the same 395-byte owner anchor')
+
+    manifests = []
+    for name, prefix in (('OS', 'UNIXNU_ROOT_OS'), ('SystemOS', 'UNIXNU_ROOT_SYSTEMOS'), ('App', 'UNIXNU_ROOT_APP')):
+        if name not in selected:
+            continue
+        digest, identity = os.environ.get(prefix + '_SHA256'), os.environ.get(prefix + '_UUID')
+        if not (digest and identity):
+            parser.error(f'missing OS profile [root] digest/UUID for {name}')
+        pdir = policies / name
+        verification = json.loads((pdir / 'verification.json').read_text(encoding='utf-8'))
+        if (not verification['real_c_signature_and_block_verification'] or
+                verification['image_sha256'] != digest or verification['volume_uuid'] != identity.upper() or
+                verification['trusted_key_sha256'] != hashlib.sha256(key).hexdigest()):
+            parser.error(f'{name}: verification.json mismatch against {build_id}')
+        header = pdir / 'manifest.header.bin'
+        data = header.read_bytes() if (tables_in_userdata and header.is_file()) else (pdir / 'manifest.bin').read_bytes()
+        if len(data) < 544 or data[56:88].hex() != digest:
+            parser.error(f'{name}: policy header digest mismatch')
+        manifests.append(data[:544] if tables_in_userdata else data)
+
+    cursor = 32 + 16 * len(manifests)
+    table = bytearray()
+    for data in manifests:
+        table += struct.pack('<QQ', cursor, len(data))
+        cursor += len(data)
+    bundle = struct.pack('<8sQQQ', b'VROOTB01', 1, len(manifests), cursor) + table + b''.join(manifests)
+    (out / 'root-policies.bin').write_bytes(bundle)
+
+    anchor = out / 'RootAnchor.c'
+    anchor.write_text('#include <stdint.h>\nconst uint8_t verified_root_key[395] = {' +
+                      ','.join(str(b) for b in key) + '};\n', encoding='utf-8')
+
+    base = out / 'IOBlockStorageDevice.cpp'
+    original = (storage / 'IOBlockStorageDevice.cpp').read_text(encoding='utf-8')
+    macro = 'OSDefineMetaClassAndAbstractStructors(IOBlockStorageDevice,IOService)'
+    if original.count(macro) != 1:
+        parser.error('Pinned IOBlockStorageDevice registration macro changed')
+    base.write_text(original.replace(macro, '''
+extern "C" const OSMetaClass *native_source_storage_parent(void);
+OSDefineMetaClassWithInit(IOBlockStorageDevice, IOService, )
+IOBlockStorageDevice::MetaClass::MetaClass()
+    : OSMetaClass("UniXNUBlockStorageDevice", native_source_storage_parent(), sizeof(IOBlockStorageDevice)) {}
+OSDefineAbstractStructors(IOBlockStorageDevice, IOService)
+OSDefineOperatorMethods(IOBlockStorageDevice)
+'''), encoding='utf-8')
+
+    # Prepare patched SM8150 copy of upstream ShengUfs
+    ufs_upstream = tree / 'drivers/ShengUfs'
+    if not (ufs_upstream / 'NativeUfs.cpp').is_file():
+        parser.error(f'ShengUfs not found at {ufs_upstream}')
+    ufs_work = out / 'ufs-src'
+    shutil.rmtree(ufs_work, ignore_errors=True)
+    shutil.copytree(ufs_upstream, ufs_work, ignore=shutil.ignore_patterns('.git', 'tests'))
+    patch_sm8150_ufs(ufs_work)
+
+    obj = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
+    cpp_rec = json.loads((obj / 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+    c_rec = json.loads((obj / 'osfmk/DEVELOPMENT/startup.o.json').read_text().strip().rstrip(','))
+
+    verified_root_dir = tree / 'kits/VerifiedRoot'
+    virtio_block_dir = tree / 'drivers/VirtioMmioBlock'
+    ram_source = tree / 'drivers/RamBlock/NativeRamBlock.cpp'
+    includes = ['-I', str(out / 'headers/include'), '-I', str(verified_root_dir / 'include'),
+                '-I', str(virtio_block_dir), '-I', str(tree / '.cache/xnu-work/osfmk')]
+    flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',
+             '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1']
+    if os.environ.get('UNIXNU_XNU_TARGET') == 'macosx':
+        osx = out / 'macos-target.h'
+        osx.write_text('/* Generated: macOS IOStorageFamily ABI on iOS-triple kernel. */\n'
+                       '#include <TargetConditionals.h>\n#undef TARGET_OS_OSX\n#define TARGET_OS_OSX 1\n',
+                       encoding='utf-8')
+        flags += ['-include', str(osx)]
+
+    sources = [
+        base,
+        ufs_work / 'NativeUfs.cpp',
+        ram_source,
+        device / 'package/SourceStorage.cpp',
+        device / 'package/SourceRootPolicies.cpp',
+        device / 'package/SourceRootBinding.cpp',
+        verified_root_dir / 'src/verified_root.c',
+        verified_root_dir / 'adapters/xnu_crypto.c',
+        anchor,
+    ]
+    late_names = {'IOBlockStorageDevice.cpp', 'NativeUfs.cpp', 'NativeRamBlock.cpp'}
+    objcopy = find_objcopy()
+    print(f'nabu-source-storage: objcopy={objcopy or "asm-fallback"}', flush=True)
+
+    objects = []
+    for source in sources:
+        record = c_rec if source.suffix == '.c' else cpp_rec
+        output = out / (source.stem + '.o')
+        command = build.compile_command(record, source, output, includes, flags)
+        if source == base:
+            command.append('-Wno-error')
+        (out / (source.stem + '.command.json')).write_text(json.dumps(command, indent=2) + '\n', encoding='utf-8')
+        if source.name in late_names:
+            final_obj = compile_late_object(command, record['directory'], source, output, objcopy)
+        else:
+            res = subprocess.run(command, cwd=record['directory'], text=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            (out / (source.stem + '.log')).write_text(res.stdout, encoding='utf-8')
+            if res.returncode:
+                raise SystemExit(res.stdout[-6000:])
+            final_obj = output
+        target.check_object(final_obj.read_bytes(), source.name)
+        objects.append(final_obj)
+
+    archive = out / 'libNabuSourceStorage.a'
+    archive.unlink(missing_ok=True)
+    subprocess.run(['xcrun', 'ar', 'rcs', str(archive), *(str(o) for o in objects)], check=True)
+    # Keep catalog output path populated too
+    catalog_output = tree / 'build/sheng-ufs/libShengUfs.a'
+    catalog_output.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(archive, catalog_output)
+    print(f'nabu-source-storage: built {archive} ({archive.stat().st_size} bytes)', flush=True)
+
+
+if __name__ == '__main__':
+    main()

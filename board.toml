@@ -147,8 +147,8 @@ ipad_identity = true
 [package.defconfig]
 "macos-27.3-26C5035r" = "nabu_macos_4k_defconfig"
 
-# Phase 1 macOS 27.3 (26C5035r) arm64e 4K-page + ARMv8.2 Software PAC bootstrap:
-# inherits [ipsw], [kernel.prelink], [userdata.windows], and root_match_volume_uuid
+# Phase 2A macOS 27.3 (26C5035r) arm64e 4K-page + ARMv8.2 SW-PAC + SM8150 UFS + owner-root:
+# inherits [ipsw], [kernel.prelink], [userdata.windows], [root], and root_match_volume_uuid
 # directly from UniXNU profiles/os/macos-27.3-26C5035r/profile.toml.
 [os_overrides."macos-27.3-26C5035r".components]
 include = [
@@ -156,6 +156,9 @@ include = [
   "ArmCpu",
   "DarwinBoot",
   "XnuPrelink",
+  "ShengUfs",
+  "VerifiedRoot",
+  "RamBlock",
 ]
 
 [os_overrides."macos-27.3-26C5035r".kernel]
@@ -168,7 +171,12 @@ archives = [
   "component:ArmDTPlatform",
   "component:ArmCpu",
   "build-libpthread-kernel.py",
+  "device:scripts/build-nabu-macos27-storage.py",
 ]
+
+[os_overrides."macos-27.3-26C5035r".kernel.embedded_components]
+ShengUfs = "device:scripts/build-nabu-macos27-storage.py"
+RamBlock = "device:scripts/build-nabu-macos27-storage.py"
 
 [os_overrides."macos-27.3-26C5035r".device_tree]
 source = "device:dts/nabu-macos.dts"
@@ -187,12 +195,14 @@ include_dirs = ["soc:dts"]
 
 [os_overrides."macos-27.3-26C5035r".payload]
 size_mib = 256
+root_policies = "{tree}/build/nabu-source-storage/root-policies.bin"
 loader = "payload"
-title = "Nabu macOS 27.3 (SW-PAC bring-up)"
+title = "Nabu macOS 27.3 (SM8150 UFS + SW-PAC)"
 kernel_args = [
   "-v", "vc-text=1", "serial=3", "debug=0x14e", "cpus=8",
   "kt_fixed_zones=120", "-no_slto_panic",
   "use_contiguous_hint=0",
+  "native-source-storage=1", "native-ufs-root=1",
   "armcpu-self-ipi=1", "timebase-hz=19200000",
 ]
 
@@ -205,4 +215,4 @@ owned_memory_size = "0x140000000"
 owned_memory_excluded_ranges = 64
 
 [os_overrides."macos-27.3-26C5035r"]
-remove = ["payload.install", "payload.root_policies", "payload.runtime"]
+remove = ["payload.install", "payload.runtime"]
