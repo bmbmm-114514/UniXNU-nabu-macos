@@ -6,7 +6,11 @@
 // device_bringup/out/nabu-touch-protocol-20261028-01/spec.md; this is new code.
 // The proprietary firmware and its partition table come from the private ADT
 // node /nabu-touch; nothing runs without the nabu-touch=1 boot argument.
+#ifdef NABU_TOUCH_SOURCE_API
+#include <IOKit/hid/IOHIDDevice.h>
+#else
 #include "OriginalHidDeviceABI.h"
+#endif
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
@@ -364,6 +368,7 @@ bool ntDownload(const Firmware &fw)
   return false;
 }
 
+#if !defined(XNU_TARGET_OS_OSX) && !__has_feature(ptrauth_calls)
 // ------------------------------------------------------------ edge contacts
 // SpringBoard's screen-edge recognizers need kIOHIDDigitizerEventFromEdgeTip on
 // contacts that begin at a panel edge; the original IOHIDEventDriver never sets
@@ -438,6 +443,7 @@ void install(IORegistryEntry *driver)
   TLOG("edge dispatch wrapper installed");
 }
 }  // namespace edge
+#endif
 
 constexpr unsigned kFingers = 10;
 struct Frame {
@@ -464,7 +470,9 @@ class NabuTouchHid : public IOHIDDevice {
   OSDeclareDefaultStructors(NabuTouchHid)
   IOWorkLoop *inputLoop = nullptr;
   bool eventDriverFound = false;
+#if !defined(XNU_TARGET_OS_OSX) && !__has_feature(ptrauth_calls)
   bool edgeEnabled = true;
+#endif
   int prevIds[kFingers] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
   int prevX[kFingers] = {}, prevY[kFingers] = {};
 
@@ -491,7 +499,9 @@ class NabuTouchHid : public IOHIDDevice {
       eventDriverFound = driver != nullptr;
       if (driver) {
         TLOG("IOHIDEventDriver attached registry-id=%llu", (unsigned long long)driver->getRegistryEntryID());
+#if !defined(XNU_TARGET_OS_OSX) && !__has_feature(ptrauth_calls)
         if (edgeEnabled) { edge::install(driver); }
+#endif
       }
     }
     return eventDriverFound;
@@ -538,7 +548,11 @@ class NabuTouchHid : public IOHIDDevice {
     if (!slot) { return; }
     report[1 + kFingers * 6] = static_cast<unsigned char>(slot);
     IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::withBytes(report, sizeof(report), kIODirectionNone);
+#ifdef NABU_TOUCH_SOURCE_API
+    IOReturn result = buffer ? handleReport(buffer, kIOHIDReportTypeInput, 0) : kIOReturnNoMemory;
+#else
     IOReturn result = buffer ? handleReport(buffer, 0, 0) : kIOReturnNoMemory;
+#endif
     OSSafeReleaseNULL(buffer);
     nabu_touch_stats[4] = nabu_touch_stats[4] + 1;
     nabu_touch_stats[5] = static_cast<uint32_t>(result);
@@ -562,8 +576,10 @@ public:
   {
     inputLoop = IOWorkLoop::workLoop();
     if (!inputLoop) { return false; }
+#if !defined(XNU_TARGET_OS_OSX) && !__has_feature(ptrauth_calls)
     uint32_t value = 1;
     if (PE_parse_boot_argn("nabu-touch-edge", &value, sizeof(value))) { edgeEnabled = value != 0; }
+#endif
     // Matching and routing contract of the original generic event driver and backboardd:
     // generic personality, built-in main-display digitizer, one collection per report,
     // no edge band removed, and no displayUUID.
@@ -603,18 +619,36 @@ NabuTouchHid *publishHid()
     TLOG("subclass registration failed");
     return nullptr;
   }
+  if (!provider) {
+    OSSafeReleaseNULL(resource);
+    OSSafeReleaseNULL(match);
+    TLOG("IOHIDResource provider unavailable");
+    return nullptr;
+  }
   NabuTouchHid *device = new NabuTouchHid;
   if (!device) { return nullptr; }
-  if (!device->init(nullptr) || !device->attach(gPlatform)) {
+  IOService *provider = gPlatform;
+  IOService *resource = nullptr;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+  if (OSDictionary *match = IOService::serviceMatching("IOHIDResource")) {
+    resource = IOService::waitForMatchingService(match, 5000000000ULL);
+    OSSafeReleaseNULL(match);
+    if (resource) { provider = resource; }
+  }
+#endif
+  if (!device->init(nullptr) || !device->attach(provider)) {
+    OSSafeReleaseNULL(resource);
     device->release();
     return nullptr;
   }
-  if (!device->start(gPlatform)) {
-    device->detach(gPlatform);
+  if (!device->start(provider)) {
+    device->detach(provider);
+    OSSafeReleaseNULL(resource);
     device->release();
     TLOG("original IOHIDDevice start failed");
     return nullptr;
   }
+  OSSafeReleaseNULL(resource);
   nabu_touch_registry_id = device->getRegistryEntryID();
   TLOG("HID digitizer published registry-id=%llu", (unsigned long long)nabu_touch_registry_id);
   return device;
@@ -700,7 +734,11 @@ void touchThread(void *, wait_result_t)
   nabu_touch_stats[0] = 1;
   NabuTouchHid *hid = publishHid();
   Firmware fw;
+#ifdef NABU_TOUCH_SOURCE_API
+  gScratch = static_cast<uint8_t *>(IOMallocData(kScratch));
+#else
   gScratch = static_cast<uint8_t *>(IOMalloc(kScratch));
+#endif
   if (!hid || !gScratch || !loadFirmware(fw)) { TLOG("stopped before hardware"); return; }
   nabu_touch_stats[0] = 2;
   gSe = map(kSePa, 0x4000);
@@ -770,8 +808,10 @@ extern "C" bool nabu_touch_publish(IOService *platform)
 {
   uint32_t enabled = 0;
   if (!PE_parse_boot_argn("nabu-touch", &enabled, sizeof(enabled)) || enabled != 1) { return false; }
-  platform->retain();
-  gPlatform = platform;
+  if (platform) {
+    platform->retain();
+    gPlatform = platform;
+  }
   thread_t thread;
   if (kernel_thread_start(touchThread, nullptr, &thread) != KERN_SUCCESS) {
     TLOG("worker thread start failed");

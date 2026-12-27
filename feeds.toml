@@ -51,13 +51,19 @@ commit = "4e1013eb8c45077b57f8d38d61b389fe899ea1c3"
 name = "GopFramebuffer"
 kind = "driver"
 git = "https://github.com/UniXNU/GopFramebuffer.git"
-commit = "cf3b42979a9c44219e7bb149543e6fc3388b58ed"
+commit = "46de784793bef981aa94b00751e13c836bb9811a"
 
 [[source]]
 name = "AppleKeyStoreState"
 kind = "driver"
 git = "https://github.com/UniXNU/AppleKeyStoreState.git"
-commit = "e59bac4ad1ac8825919ae94da8440a64d8ab90b3"
+commit = "f08daaacce161c5eb462c5fc29fc3aded248e1a9"
+
+[[source]]
+name = "SoftwareAES"
+kind = "driver"
+git = "https://github.com/UniXNU/SoftwareAES.git"
+commit = "f0a748968973a1eb865d431e358cf1be902dbb11"
 
 [[source]]
 name = "XnuPrelink"

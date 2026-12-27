@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -1597,10 +1597,49 @@
+@@ -1597,10 +1597,51 @@
  #if !CONFIG_NETBOOT
  int
  netboot_root(void);
@@ -29,7 +29,9 @@ diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 +void (*arm64_platform_idle_resume_hook)(cpu_id_t cpu_id) = NULL;
 +
 +volatile uint32_t sheng_system_sleeping = 0;
++#if !(defined(XNU_NATIVE_LEGACY_DISPLAY) && XNU_NATIVE_LEGACY_DISPLAY)
 +volatile uint32_t native_legacy_panel_off = 0;
++#endif
 +volatile uint32_t native_external_display_active = 0;
 +
 +bool sheng_sched_has_active_gpu_render(void);
