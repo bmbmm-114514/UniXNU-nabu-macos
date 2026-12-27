@@ -449,6 +449,43 @@ extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,u
 extern "C" IOReturn qcom_dsi_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
 extern "C" IOReturn sheng_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
 extern "C" IOReturn qcom_dsi_backlight_set_nits(int32_t) {return kIOReturnUnsupported;}
+// Strong no-op stubs for optional Adreno/DPU9 hooks referenced by GopFramebuffer/NativeLegacyDisplay.cpp
+// (static arm64e kernel links reject undefined weak_import chained-fixup imports).
+extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) {
+    if (submitted) *submitted = 0;
+    if (retired) *retired = 0;
+    return false;
+}
+extern "C" bool native_adreno_fences_detail(uint32_t *submitted, uint32_t *retired, uint32_t *ringDone, uint32_t *pending) {
+    if (submitted) *submitted = 0;
+    if (retired) *retired = 0;
+    if (ringDone) *ringDone = 0;
+    if (pending) *pending = 0;
+    return false;
+}
+extern "C" void native_adreno_register_display_wake(void (*)(void *), void *) {}
+extern "C" bool native_adreno_ring_done_lockfree(uint32_t *done) {
+    if (done) *done = 0;
+    return false;
+}
+extern "C" void native_adreno_scanout_released(uint64_t) {}
+extern "C" bool native_adreno_surface_fence(uint64_t, uint32_t *fence) {
+    if (fence) *fence = 0;
+    return false;
+}
+extern "C" bool native_dpu_query_ubwc_surface(uint64_t, uint32_t *, uint32_t *, uint32_t *, uint32_t *) {return false;}
+extern "C" bool native_dpu_retain_ubwc_companion(uint64_t, void **, uint32_t *, uint32_t *, uint32_t *, uint32_t *) {return false;}
+extern "C" void native_dpu_set_scanout_slot(unsigned, uint64_t) {}
+extern "C" bool native_dpu_ubwc_companion_matches(uint64_t, const void *, bool) {return false;}
+extern "C" bool native_dpu_ubwc_ready(void) {return false;}
+extern "C" bool native_gpu_trace_enabled(void) {return false;}
+extern "C" void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
+extern "C" void sheng_display_standby_notify(bool) {}
+extern "C" bool sheng_display_standby_wait_awake(void) {return true;}
+extern "C" void sheng_dpu_vblank_arm(bool) {}
+extern "C" uint64_t sheng_dpu_vblank_last_abs(void) {return 0;}
+extern "C" int sheng_dpu_vblank_register(void (*)(void *), void *) {return -1;}
+extern "C" void sheng_gpu_note_display_wait(void) {}
 ''' + ('''extern "C" uint64_t native_legacy_surface_plane_offset(OSObject *,uint32_t) {return 0;}
 extern "C" uint64_t native_legacy_surface_plane_stride(OSObject *,uint32_t) {return 0;}
 extern "C" uint64_t native_legacy_surface_plane_width(OSObject *,uint32_t) {return 0;}
