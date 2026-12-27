@@ -1,0 +1,166 @@
+Xiaomi Pad 5 (nabu) persistent ramoops console mirror for macOS 27.3.
+
+Mirrors every console (_cnputc / console_write_unbuffered), kprintf (PE_kputc),
+and panic character to the hardware-preserved Linux console-ramoops-0 region
+at 0xa1800000 (2 MiB linear window inside the 4 MiB ramoops console zone
+defined in sm8150-xiaomi-nabu.dts) using an uncached Device-nGnRnE ml_io_map()
+mapping with a Linux persistent_ram_buffer header (PERSISTENT_RAM_SIG).
+
+After a hang or panic, rebooting into Googlebook OS exposes the full verbatim
+boot log at /sys/fs/pstore/console-ramoops-0. Enabled by default; pass
+nabu-ramoops=0 to disable.
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 7aae936..4464a44 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -141,6 +141,89 @@ SECURITY_READ_ONLY_LATE(uint32_t) cons_ops_index = VC_CONS_OPS;
+ extern bool console_mirror;
+ bool console_mirror = false;
+ 
++/*
++ * Xiaomi Pad 5 (nabu) persistent ramoops console mirror.
++ * 0xa1800000 is the console-ramoops-0 physical base on SM8150 nabu (4 MiB zone,
++ * outside XNU's 0xc0000000+ RAM window). We use a 2 MiB linear buffer (well
++ * below Linux's ~3.55 MiB post-ECC buffer_size) mapped Device-nGnRnE so every
++ * byte hits DRAM immediately without locks or cache flushes.
++ */
++#define NABU_RAMOOPS_PA        0xa1800000ULL
++#define NABU_RAMOOPS_MAP_SIZE  0x200000u
++#define NABU_RAMOOPS_HDR_SIZE  12u
++#define NABU_RAMOOPS_MAX_DATA  (NABU_RAMOOPS_MAP_SIZE - NABU_RAMOOPS_HDR_SIZE)
++#define NABU_RAMOOPS_SIG       0x43474244u /* PERSISTENT_RAM_SIG "DBGC" */
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++void nabu_ramoops_init(void);
++void nabu_ramoops_putc(char c);
++
++static volatile uint32_t *nabu_ramoops_hdr = NULL;
++static volatile uint8_t *nabu_ramoops_data = NULL;
++static uint32_t nabu_ramoops_pos = 0;
++static uint32_t nabu_ramoops_ready = 0;
++static char nabu_ramoops_early[16384];
++static uint32_t nabu_ramoops_early_len = 0;
++
++static inline void
++nabu_ramoops_store_byte(char c)
++{
++	if (c == '\r') {
++		return;
++	}
++	uint32_t pos = __atomic_fetch_add(&nabu_ramoops_pos, 1, __ATOMIC_RELAXED);
++	if (pos >= NABU_RAMOOPS_MAX_DATA) {
++		return;
++	}
++	nabu_ramoops_data[pos] = (uint8_t)c;
++	uint32_t end = __atomic_load_n(&nabu_ramoops_pos, __ATOMIC_RELAXED);
++	if (end > NABU_RAMOOPS_MAX_DATA) {
++		end = NABU_RAMOOPS_MAX_DATA;
++	}
++	nabu_ramoops_hdr[1] = end; /* start */
++	nabu_ramoops_hdr[2] = end; /* size  */
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++void
++nabu_ramoops_init(void)
++{
++	if (nabu_ramoops_ready) {
++		return;
++	}
++	vm_offset_t va = ml_io_map((vm_offset_t)NABU_RAMOOPS_PA, NABU_RAMOOPS_MAP_SIZE);
++	if (!va) {
++		return;
++	}
++	nabu_ramoops_hdr = (volatile uint32_t *)va;
++	nabu_ramoops_data = (volatile uint8_t *)(va + NABU_RAMOOPS_HDR_SIZE);
++	nabu_ramoops_hdr[0] = NABU_RAMOOPS_SIG;
++	nabu_ramoops_hdr[1] = 0;
++	nabu_ramoops_hdr[2] = 0;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	uint32_t n = __atomic_load_n(&nabu_ramoops_early_len, __ATOMIC_ACQUIRE);
++	if (n > sizeof(nabu_ramoops_early)) {
++		n = sizeof(nabu_ramoops_early);
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		nabu_ramoops_store_byte(nabu_ramoops_early[i]);
++	}
++	__atomic_store_n(&nabu_ramoops_ready, 1, __ATOMIC_RELEASE);
++}
++
++void
++nabu_ramoops_putc(char c)
++{
++	if (!__atomic_load_n(&nabu_ramoops_ready, __ATOMIC_ACQUIRE)) {
++		uint32_t idx = __atomic_fetch_add(&nabu_ramoops_early_len, 1, __ATOMIC_RELAXED);
++		if (idx < sizeof(nabu_ramoops_early)) {
++			nabu_ramoops_early[idx] = c;
++		}
++		return;
++	}
++	nabu_ramoops_store_byte(c);
++}
++
+ LCK_GRP_DECLARE(console_lck_grp, "console");
+ 
+ /* If the NMI string is entered into the console, the system will enter the debugger. */
+@@ -270,6 +353,7 @@ _cnputc(char c, bool poll)
+ 	if (console_mirror) {
+ 		cons_ops[idx == SERIAL_CONS_OPS ? VC_CONS_OPS : SERIAL_CONS_OPS].putc(c, poll);
+ 	}
++	nabu_ramoops_putc(c);
+ }
+ 
+ /**
+@@ -618,6 +702,7 @@ void
+ console_write_unbuffered(char c)
+ {
+ 	if (disableConsoleOutput) {
++		nabu_ramoops_putc(c);
+ 		return;
+ 	}
+ 
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+index c90e6ad..ab7ab32 100644
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -561,6 +561,13 @@ PE_create_console(void)
+ 	 */
+ 	check_for_panic_log();
+ 
++	uint32_t nabu_ramoops = 1;
++	PE_parse_boot_argn("nabu-ramoops", &nabu_ramoops, sizeof(nabu_ramoops));
++	if (nabu_ramoops) {
++		extern void nabu_ramoops_init(void);
++		nabu_ramoops_init();
++	}
++
+ 	/*
+ 	 * vc-text=1 draws the kernel console as text on the boot framebuffer and mirrors it with the serial console
+ 	 * (as on the UniXNU virtual boards). v_display stays set, so a display driver can still take the framebuffer over.
+diff --git a/pexpert/arm/pe_kprintf.c b/pexpert/arm/pe_kprintf.c
+index fea9411..4116f22 100644
+--- a/pexpert/arm/pe_kprintf.c
++++ b/pexpert/arm/pe_kprintf.c
+@@ -58,13 +58,21 @@ PE_init_kprintf_config(void)
+ // Do this early, so other code can depend on whether kprintf is enabled.
+ STARTUP(TUNABLES, STARTUP_RANK_LAST, PE_init_kprintf_config);
+ 
++extern void nabu_ramoops_putc(char c);
++static void
++nabu_kputc_crlf(char c)
++{
++	nabu_ramoops_putc(c);
++	serial_putc_crlf(c);
++}
++
+ __startup_func
+ static void
+ PE_init_kprintf(void)
+ {
+ 	if (boot_progress_active()) { PE_kputc = boot_progress_putc; return; }
+ 	if (serial_init()) {
+-		PE_kputc = serial_putc_crlf;
++		PE_kputc = nabu_kputc_crlf;
+ 	} else {
+ 		/**
+ 		 * If serial failed to initialize then fall back to using the console,

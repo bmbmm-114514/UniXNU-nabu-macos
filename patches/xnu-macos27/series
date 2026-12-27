@@ -1,3 +1,4 @@
 nabu-arm82-sw-pac.patch
 nabu-macos27-hook-stubs.patch
 nabu-kernel-stack-shift.patch
+nabu-ramoops-console.patch
