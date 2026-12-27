@@ -288,7 +288,8 @@ def compile_late_object(command, cwd, source, output, objcopy):
     if res.returncode:
         raise SystemExit(res.stdout[-6000:])
 
-    label_re = re.compile(rf'^"?_{re.escape(init_sym)}"?:(?:\s|$|;)')
+    # init_sym ("__GLOBAL__sub_I_<name>") already carries Mach-O's leading underscore.
+    label_re = re.compile(rf'^"?{re.escape(init_sym)}"?:(?:\s|$|;)')
     lines = asm.read_text(encoding='utf-8').splitlines()
     out_lines = []
     skip_mod_init = False
@@ -306,12 +307,12 @@ def compile_late_object(command, cwd, source, output, objcopy):
             else:
                 continue
         if not globalized and label_re.match(s):
-            out_lines.append(f'\t.globl\t_{init_sym}')
+            out_lines.append(f'\t.globl\t{init_sym}')
             globalized = True
         out_lines.append(line)
     if not globalized:
         matches = [l.strip() for l in lines if 'GLOBAL__sub_I' in l][:10]
-        raise SystemExit(f'{asm}: failed to locate _{init_sym}: (saw: {matches})')
+        raise SystemExit(f'{asm}: failed to locate {init_sym}: (saw: {matches})')
     if not stripped:
         raise SystemExit(f'{asm}: failed to locate __DATA,__mod_init_func section')
     asm.write_text('\n'.join(out_lines) + '\n', encoding='utf-8')
