@@ -619,12 +619,6 @@ NabuTouchHid *publishHid()
     TLOG("subclass registration failed");
     return nullptr;
   }
-  if (!provider) {
-    OSSafeReleaseNULL(resource);
-    OSSafeReleaseNULL(match);
-    TLOG("IOHIDResource provider unavailable");
-    return nullptr;
-  }
   NabuTouchHid *device = new NabuTouchHid;
   if (!device) { return nullptr; }
   IOService *provider = gPlatform;
@@ -636,6 +630,11 @@ NabuTouchHid *publishHid()
     if (resource) { provider = resource; }
   }
 #endif
+  if (!provider) {
+    device->release();
+    TLOG("IOHIDResource provider unavailable");
+    return nullptr;
+  }
   if (!device->init(nullptr) || !device->attach(provider)) {
     OSSafeReleaseNULL(resource);
     device->release();
