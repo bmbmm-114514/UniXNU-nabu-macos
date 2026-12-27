@@ -187,9 +187,10 @@ include_dirs = ["soc:dts"]
 
 [os_overrides."macos-27.3-26C5035r".payload]
 size_mib = 256
+loader = "payload"
 title = "Nabu macOS 27.3 (SW-PAC bring-up)"
 kernel_args = [
-  "-v", "serial=3", "debug=0x14e", "cpus=8",
+  "-v", "vc-text=1", "serial=3", "debug=0x14e", "cpus=8",
   "kt_fixed_zones=120", "-no_slto_panic",
   "use_contiguous_hint=0",
   "armcpu-self-ipi=1", "timebase-hz=19200000",
@@ -198,7 +199,10 @@ kernel_args = [
 [os_overrides."macos-27.3-26C5035r".payload.adt]
 # T6050 (Mac17,11) identity; root_match_volume_uuid comes from macos-27.3-26C5035r/profile.toml.
 chip_id = "6050"
+# Matches dts/nabu-macos.dts memory@c0000000 (5 GiB); excluded-range table lets DarwinBoot span
+# fragmented UEFI EfiConventionalMemory runs without hitting Out of Resources.
 owned_memory_size = "0x140000000"
+owned_memory_excluded_ranges = 64
 
 [os_overrides."macos-27.3-26C5035r"]
 remove = ["payload.install", "payload.root_policies", "payload.runtime"]
