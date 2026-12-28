@@ -131,6 +131,66 @@ def patch_sm8150_ufs(src_dir):
     )
     smmu_path.write_text(smmu, encoding='utf-8')
 
+    # 2b. TransferPoll.h -> add hard poll bound so transfers always terminate even without timer IRQs
+    poll_path = src_dir / 'TransferPoll.h'
+    poll = poll_path.read_text(encoding='utf-8')
+    poll = replace_exact(
+        poll,
+        'static constexpr uint32_t kUfsFatalStatus = 0x71880U;\n',
+        'static constexpr uint32_t kUfsFatalStatus = 0x71880U;\n'
+        'static constexpr uint32_t kUfsMaxPolls = 4000000U;\n',
+        'TransferPoll.h kUfsMaxPolls',
+    )
+    poll = replace_exact(
+        poll,
+        '    ++state.polls;\n',
+        '    ++state.polls;\n'
+        '    if (state.polls >= kUfsMaxPolls) return UfsTransferEnd::Timeout;\n',
+        'TransferPoll.h poll bound',
+    )
+    poll_path.write_text(poll, encoding='utf-8')
+
+    # 2c. RootQueue.h -> replace blocking IODelay(10) in hostWaitRegister with counter-bounded nabuBusyWaitUs(10)
+    queue_path = src_dir / 'RootQueue.h'
+    queue = queue_path.read_text(encoding='utf-8')
+    queue = replace_exact(
+        queue,
+        '  uint64_t deadline;\n'
+        '  clock_interval_to_deadline (100, kMillisecondScale, &deadline);\n'
+        '  do {\n'
+        '    if ((read32 (gHost.hc, offset) & mask) == value) return true;\n'
+        '    IODelay (10);\n'
+        '  } while (mach_absolute_time () < deadline);\n'
+        '  return false;\n',
+        '  uint64_t deadline;\n'
+        '  clock_interval_to_deadline (100, kMillisecondScale, &deadline);\n'
+        '  for (unsigned spins = 0; spins < 20000; ++spins) {\n'
+        '    if ((read32 (gHost.hc, offset) & mask) == value) return true;\n'
+        '    if (mach_absolute_time () >= deadline) break;\n'
+        '    nabuBusyWaitUs (10);\n'
+        '  }\n'
+        '  return false;\n',
+        'RootQueue.h busy wait',
+    )
+    queue_path.write_text(queue, encoding='utf-8')
+
+    # 2d. RootCommands.h -> replace blocking IODelay in panic-slot and BUSY retry with nabuBusyWaitUs
+    cmds_path = src_dir / 'RootCommands.h'
+    cmds = cmds_path.read_text(encoding='utf-8')
+    cmds = replace_exact(
+        cmds,
+        '      IODelay (1);\n',
+        '      nabuBusyWaitUs (1);\n',
+        'RootCommands.h hostSlotTake busy wait',
+    )
+    cmds = replace_exact(
+        cmds,
+        '  IODelay (attempt < 4 ? 50U << attempt : 1000U);\n',
+        '  nabuBusyWaitUs (attempt < 4 ? 50U << attempt : 1000U);\n',
+        'RootCommands.h hostRetryable busy wait',
+    )
+    cmds_path.write_text(cmds, encoding='utf-8')
+
     # 3. RootLayout.h -> target GPT partition "macos" and log discovered GPT partitions
     layout_path = src_dir / 'RootLayout.h'
     layout = layout_path.read_text(encoding='utf-8')
@@ -173,6 +233,100 @@ def patch_sm8150_ufs(src_dir):
     # 4. NativeUfs.cpp -> SM8150 compatible, stream 0x300, SMMU 0x100000, no 0x9e000, read-only, bring-up log
     cpp_path = src_dir / 'NativeUfs.cpp'
     cpp = cpp_path.read_text(encoding='utf-8')
+    # Add counter-bounded nabuBusyWaitUs() helper (matches proven UniXNU-nabu; avoids IODelay/IOSleep
+    # timer-block hangs during early bsd_init before timer interrupts / powergate_latency are active).
+    cpp = replace_exact(
+        cpp,
+        '#include "RootTransportLayout.h"\n',
+        '#include "RootTransportLayout.h"\n'
+        'static void nabuBusyWaitUs (uint32_t usec)\n'
+        '{\n'
+        '  uint64_t deadline = 0;\n'
+        '  uint64_t maxSpins = uint64_t (usec) * 1000ULL;\n'
+        '  if (maxSpins > 2000000ULL) maxSpins = 2000000ULL;\n'
+        '  clock_interval_to_deadline (usec, kMicrosecondScale, &deadline);\n'
+        '  for (uint64_t spins = 0; spins < maxSpins; ++spins) {\n'
+        '    if (mach_absolute_time () >= deadline) break;\n'
+        '    __asm__ __volatile__ ("yield");\n'
+        '  }\n'
+        '}\n',
+        'NativeUfs.cpp nabuBusyWaitUs helper',
+    )
+    # In polling mode (!hostInterruptMode()), pause with nabuBusyWaitUs(2) instead of IODelay(2)
+    # so early bring-up commands (NOP OUT, power query, TUR, GPT/manifest reads) never block on a timer.
+    cpp = replace_exact(
+        cpp,
+        'static void hostWaitCompletion (unsigned slot, uint32_t seen, uint64_t started)\n'
+        '{\n'
+        '  const uint32_t spinUs = *static_cast<volatile uint32_t *> (&gSpinUs);\n'
+        '  if (spinUs != gSpinTicksUs) { nanoseconds_to_absolutetime (uint64_t (spinUs) * 1000, &gSpinTicks); gSpinTicksUs = spinUs; }\n'
+        '  const uint64_t now = mach_absolute_time ();\n'
+        '  const bool canBlock = preemption_enabled ();   // interrupts on and preemption level 0\n'
+        '  // A stale read after a migration only moves the switch to sleeping by one pause.\n'
+        '  const bool preemptPending = canBlock && (*ast_pending () & AST_PREEMPTION) != 0;\n'
+        '  const uint64_t effSpin = ufsAdaptiveSpinTicks (gSpinTicks, __atomic_load_n (&gSlotsBusy, __ATOMIC_RELAXED));\n'
+        '  const UfsWaitStep step = ufsWaitStep (gWaitMode, hostInterruptMode (), canBlock, preemptPending, now - started, effSpin);\n'
+        '  if (step == UfsWaitStep::Spin) {\n'
+        '    __builtin_arm_wfe ();\n'
+        '    UfsSlotSpin &spin = gSlotSpin[slot];\n'
+        '    spin.pauses = spin.pauses + 1;\n'
+        '    spin.ticks = spin.ticks + (mach_absolute_time () - now);\n'
+        '    return;\n'
+        '  }\n'
+        '  if (step == UfsWaitStep::Pause) {\n'
+        '    IODelay (2);\n'
+        '    __atomic_fetch_add (&gWaitPauses, 1, __ATOMIC_RELAXED);\n'
+        '    __atomic_fetch_add (&gWaitPauseTicks, mach_absolute_time () - now, __ATOMIC_RELAXED);\n'
+        '    return;\n'
+        '  }',
+        'static void hostWaitCompletion (unsigned slot, uint32_t seen, uint64_t started)\n'
+        '{\n'
+        '  const uint64_t now = mach_absolute_time ();\n'
+        '  if (!hostInterruptMode ()) {\n'
+        '    nabuBusyWaitUs (2);\n'
+        '    __atomic_fetch_add (&gWaitPauses, 1, __ATOMIC_RELAXED);\n'
+        '    __atomic_fetch_add (&gWaitPauseTicks, mach_absolute_time () - now, __ATOMIC_RELAXED);\n'
+        '    return;\n'
+        '  }\n'
+        '  const uint32_t spinUs = *static_cast<volatile uint32_t *> (&gSpinUs);\n'
+        '  if (spinUs != gSpinTicksUs) { nanoseconds_to_absolutetime (uint64_t (spinUs) * 1000, &gSpinTicks); gSpinTicksUs = spinUs; }\n'
+        '  const bool canBlock = preemption_enabled ();   // interrupts on and preemption level 0\n'
+        '  // A stale read after a migration only moves the switch to sleeping by one pause.\n'
+        '  const bool preemptPending = canBlock && (*ast_pending () & AST_PREEMPTION) != 0;\n'
+        '  const uint64_t effSpin = ufsAdaptiveSpinTicks (gSpinTicks, __atomic_load_n (&gSlotsBusy, __ATOMIC_RELAXED));\n'
+        '  const UfsWaitStep step = ufsWaitStep (gWaitMode, true, canBlock, preemptPending, now - started, effSpin);\n'
+        '  if (step == UfsWaitStep::Spin) {\n'
+        '    __builtin_arm_wfe ();\n'
+        '    UfsSlotSpin &spin = gSlotSpin[slot];\n'
+        '    spin.pauses = spin.pauses + 1;\n'
+        '    spin.ticks = spin.ticks + (mach_absolute_time () - now);\n'
+        '    return;\n'
+        '  }\n'
+        '  if (step == UfsWaitStep::Pause) {\n'
+        '    nabuBusyWaitUs (2);\n'
+        '    __atomic_fetch_add (&gWaitPauses, 1, __ATOMIC_RELAXED);\n'
+        '    __atomic_fetch_add (&gWaitPauseTicks, mach_absolute_time () - now, __ATOMIC_RELAXED);\n'
+        '    return;\n'
+        '  }',
+        'NativeUfs.cpp hostWaitCompletion non-blocking busy wait',
+    )
+    # Keep IRQ completion mode opt-in via native-ufs-irq=1 during SM8150 Phase 2A bring-up.
+    cpp = replace_exact(
+        cpp,
+        'static void hostEnableInterrupt (void)\n'
+        '{\n'
+        '  if (gIrqMode || !&armcpu_spi_attach || !&armcpu_spi_mask) return;',
+        'static void hostEnableInterrupt (void)\n'
+        '{\n'
+        '  uint32_t irqWanted = 0;\n'
+        '  PE_parse_boot_argn ("native-ufs-irq", &irqWanted, sizeof (irqWanted));\n'
+        '  if (irqWanted != 1) return;\n'
+        '  if (gIrqMode || !&armcpu_spi_attach || !&armcpu_spi_mask) return;',
+        'NativeUfs.cpp hostEnableInterrupt opt-in on SM8150',
+    )
+    # Replace early bring-up IOSleep calls with nabuBusyWaitUs so bring-up cannot hang on timer wakeups.
+    cpp = replace_exact(cpp, '    IOSleep (50);\n', '    nabuBusyWaitUs (50000);\n', 'NativeUfs.cpp wake busy wait')
+    cpp = replace_exact(cpp, '    IOSleep (10);\n', '    nabuBusyWaitUs (10000);\n', 'NativeUfs.cpp TUR retry busy wait')
     cpp = replace_exact(
         cpp,
         'match = text && contains (text, data->getLength (), "qcom,sm8550-ufshc");',
@@ -399,12 +553,20 @@ def patch_sm8150_ufs(src_dir):
         '    *why = "NOP OUT";\n'
         '    return false;\n'
         '  }',
-        '  if (hostNop () != kIOReturnSuccess) {\n'
-        '    gHost.ready = false;\n'
-        '    *why = "NOP OUT";\n'
-        '    return false;\n'
+        '  {\n'
+        '    IOReturn nopStatus = hostNop ();\n'
+        '    if (nopStatus != kIOReturnSuccess) {\n'
+        '      printf ("NativeUfs: NOP OUT failed res=%08x ocs=%x polls=%u db=%08x is=%08x cur_db=%08x cur_is=%08x fsr=%08x gfsr=%08x\\n",\n'
+        '              static_cast<unsigned> (nopStatus), gRootDiagnostic.ocs, gRootDiagnostic.polls,\n'
+        '              gRootDiagnostic.dbSeen, gRootDiagnostic.isSeen,\n'
+        '              read32 (gHost.hc, 0x58), read32 (gHost.hc, 0x20),\n'
+        '              gHost.cb ? read32 (gHost.cb, 0x58) : 0U, gHost.smmu ? read32 (gHost.smmu, 0x48) : 0U);\n'
+        '      gHost.ready = false;\n'
+        '      *why = "NOP OUT";\n'
+        '      return false;\n'
+        '    }\n'
         '  }\n'
-        '  printf ("NativeUfs: NOP OUT ok\\n");',
+        '  printf ("NativeUfs: NOP OUT ok (polls=%u is=%08x)\\n", gRootDiagnostic.polls, gRootDiagnostic.isSeen);',
         'NativeUfs.cpp NOP OUT breadcrumb',
     )
     cpp = replace_exact(
