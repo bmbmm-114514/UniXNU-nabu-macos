@@ -103,6 +103,32 @@ def patch_sm8150_ufs(src_dir):
         '  }\n',
         'SmmuTakeover.h existing bank lookup',
     )
+    smmu = replace_exact(
+        smmu,
+        '  if (!p.reuse) write(cb, 0);\n'
+        '  if (read(cb) != 0) return "SMMU bypass disable readback";\n'
+        '  // Set VA64 before exposing a newly allocated stream. Repair an exclusive\n'
+        '  // existing 32-bit bypass too; do not silently reuse the faulty state.\n'
+        '  if (read(0x1800 + 4 * p.bank) != 1) write(0x1800 + 4 * p.bank, 1);\n'
+        '  if (!p.reuse) write(0x1000 + 4 * p.bank, 0x10000);\n'
+        '  if (read(0x1800 + 4 * p.bank) != 1 || read(0x1000 + 4 * p.bank) != 0x10000 || read(cb) != 0)\n'
+        '    return "SMMU VA64 bypass readback";',
+        '  if (!p.reuse) {\n'
+        '    write(cb, 0);\n'
+        '    if (read(cb) != 0) return "SMMU bypass disable readback";\n'
+        '    if (read(0x1800 + 4 * p.bank) != 1) write(0x1800 + 4 * p.bank, 1);\n'
+        '    write(0x1000 + 4 * p.bank, 0x10000);\n'
+        '    if (read(0x1800 + 4 * p.bank) != 1 || read(0x1000 + 4 * p.bank) != 0x10000 || read(cb) != 0)\n'
+        '      return "SMMU VA64 bypass readback";\n'
+        '  } else {\n'
+        '    // SM8150 firmware bypass bank reuse: preserve firmware-owned fields, verify bypass contract.\n'
+        '    if ((read(cb) & 1U) ||\n'
+        '        ((read(0x1000 + 4 * p.bank) >> 16) & 3U) != 1U ||\n'
+        '        !(read(0x1800 + 4 * p.bank) & 1U))\n'
+        '      return "SMMU reused bypass changed";\n'
+        '  }',
+        'SmmuTakeover.h configureUfsSmmu bypass reuse',
+    )
     smmu_path.write_text(smmu, encoding='utf-8')
 
     # 3. RootLayout.h -> target GPT partition "macos" and log discovered GPT partitions
@@ -284,6 +310,64 @@ def patch_sm8150_ufs(src_dir):
         '          read32 (gHost.hc, 0x30), read32 (gHost.hc, 0x34));',
         'NativeUfs.cpp SM8150 GCC guard and HC log',
     )
+    # Use 1-slot 136 KiB contiguous DMA by default on 4K-page SM8150 (avoids 2.04 MiB / 522-page
+    # cpm_allocate hang during early bsd_init; matches proven UniXNU-nabu; opt-in native-ufs-multislot=1).
+    cpp = replace_exact(
+        cpp,
+        '  // Smaller regions keep the same layout for their first slots: 16, then 8, then 1.\n'
+        '  const uint32_t sizes[3] = { uint32_t (kDmaBytes), uint32_t (kDmaBytesEightSlots), uint32_t (kDmaBytesOneSlot) };\n'
+        '  const unsigned counts[3] = { kRegionSlots, 8, 1 };\n'
+        '  for (unsigned attempt = 0; attempt < 3 && !gHost.virt; ++attempt) {\n'
+        '    const uint32_t bytes = sizes[attempt];\n'
+        '    if (counts[attempt] > slots && counts[attempt] > 1) continue;\n'
+        '    const vm_size_t allocBytes = round_page (static_cast<vm_size_t> (bytes));\n'
+        '    IOBufferMemoryDescriptor *dma = IOBufferMemoryDescriptor::inTaskWithOptions (\n'
+        '      kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |\n'
+        '      static_cast<IOOptionBits> (kIOMemoryMapperNone),\n'
+        '      allocBytes, PAGE_SIZE);\n'
+        '    if (!dma) continue;\n'
+        '    uint8_t *virt = static_cast<uint8_t *> (dma->getBytesNoCopy ());\n'
+        '    IOByteCount contiguous = 0;\n'
+        '    uint64_t phys = dma->getPhysicalSegment (0, &contiguous, kIOMemoryMapperNone);',
+        '  // On 4K-page SM8150, default to 1-slot 136 KiB (34 pages) to avoid 2 MiB+ cpm_allocate hangs.\n'
+        '  uint32_t multiSlot = 0;\n'
+        '  PE_parse_boot_argn ("native-ufs-multislot", &multiSlot, sizeof (multiSlot));\n'
+        '  const uint32_t sizes[3] = { uint32_t (kDmaBytes), uint32_t (kDmaBytesEightSlots), uint32_t (kDmaBytesOneSlot) };\n'
+        '  const unsigned counts[3] = { kRegionSlots, 8, 1 };\n'
+        '  const unsigned firstAttempt = (multiSlot == 1) ? 0 : 2;\n'
+        '  for (unsigned attempt = firstAttempt; attempt < 3 && !gHost.virt; ++attempt) {\n'
+        '    const uint32_t bytes = sizes[attempt];\n'
+        '    if (counts[attempt] > slots && counts[attempt] > 1) continue;\n'
+        '    const vm_size_t allocBytes = round_page (static_cast<vm_size_t> (bytes));\n'
+        '    printf ("NativeUfs: alloc DMA attempt=%u bytes=%lu (wide=%d slots=%u)\\n",\n'
+        '            attempt, static_cast<unsigned long> (allocBytes), static_cast<int> (wide), slots);\n'
+        '    IOBufferMemoryDescriptor *dma = IOBufferMemoryDescriptor::inTaskWithOptions (\n'
+        '      kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |\n'
+        '      static_cast<IOOptionBits> (kIOMemoryMapperNone),\n'
+        '      allocBytes, PAGE_SIZE);\n'
+        '    if (!dma) {\n'
+        '      printf ("NativeUfs: alloc DMA attempt=%u returned null\\n", attempt);\n'
+        '      continue;\n'
+        '    }\n'
+        '    uint8_t *virt = static_cast<uint8_t *> (dma->getBytesNoCopy ());\n'
+        '    IOByteCount contiguous = 0;\n'
+        '    uint64_t phys = dma->getPhysicalSegment (0, &contiguous, kIOMemoryMapperNone);\n'
+        '    printf ("NativeUfs: DMA seg virt=%p phys=%llx contig=%llu\\n",\n'
+        '            virt, static_cast<unsigned long long> (phys), static_cast<unsigned long long> (contiguous));',
+        'NativeUfs.cpp 4K-safe 1-slot DMA default and breadcrumbs',
+    )
+    cpp = replace_exact(
+        cpp,
+        '  UfsSmmuPlan plan = planUfsSmmu (stream, dma, bytes, [smmu](unsigned offset) { return read32 (smmu, offset); }, startFromTop);\n'
+        '  gRootDiagnostic.smmuId1 = read32 (smmu, 0x24);',
+        '  UfsSmmuPlan plan = planUfsSmmu (stream, dma, bytes, [smmu](unsigned offset) { return read32 (smmu, offset); }, startFromTop);\n'
+        '  printf ("NativeUfs: SMMU plan sid=%x slot=%u bank=%u reuse=%d move=%d smr=%08x s2cr=%08x err=%s\\n",\n'
+        '          static_cast<unsigned> (stream), plan.slot, plan.bank,\n'
+        '          static_cast<int> (plan.reuse), static_cast<int> (plan.move),\n'
+        '          plan.smr, plan.s2cr, plan.error ? plan.error : "none");\n'
+        '  gRootDiagnostic.smmuId1 = read32 (smmu, 0x24);',
+        'NativeUfs.cpp smmuBypassStream plan breadcrumb',
+    )
     cpp = replace_exact(
         cpp,
         '  if (!hostStopQueue (why)) return false;\n'
@@ -298,6 +382,15 @@ def patch_sm8150_ufs(src_dir):
         '  smmuBypassStream (0x300, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes, 1);\n'
         '  printf ("NativeUfs: SMMU ok bank=%u slot=%u\\n", report[0] >> 16, report[0] & 0xffffU);',
         'NativeUfs.cpp SMMU breadcrumbs',
+    )
+    cpp = replace_exact(
+        cpp,
+        '  if (!hostStartQueue (why)) return false;\n'
+        '  gRootDiagnostic.stage = "NOP OUT";',
+        '  if (!hostStartQueue (why)) return false;\n'
+        '  printf ("NativeUfs: queue started, sending NOP OUT\\n");\n'
+        '  gRootDiagnostic.stage = "NOP OUT";',
+        'NativeUfs.cpp queue started breadcrumb',
     )
     cpp = replace_exact(
         cpp,
