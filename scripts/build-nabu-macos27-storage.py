@@ -174,9 +174,75 @@ def patch_sm8150_ufs(src_dir):
     )
     queue_path.write_text(queue, encoding='utf-8')
 
-    # 2d. RootCommands.h -> replace blocking IODelay in panic-slot and BUSY retry with nabuBusyWaitUs
+    # 2d. RootCommands.h -> replace blocking IODelay in panic-slot and BUSY retry with nabuBusyWaitUs,
+    # and build scatter-gather PRDT entries for non-contiguous 4K bounce buffers (dataBytes > 4096).
     cmds_path = src_dir / 'RootCommands.h'
     cmds = cmds_path.read_text(encoding='utf-8')
+    cmds = replace_exact(
+        cmds,
+        '  const unsigned entries = dataBytes ? (prds ? prds : 1U) : 0U;\n'
+        '  words[7] = entries | ((kPrdtOffset >> 2) << 16);\n'
+        '  if (dataBytes) {\n'
+        '    uint32_t *table = reinterpret_cast<uint32_t *> (slot.ucd + kPrdtOffset);\n'
+        '    uint64_t sum = 0;\n'
+        '    for (unsigned i = 0; i < entries; ++i) {\n'
+        '      const uint64_t address = prds ? prd[i].addr : slot.dataPhys;\n'
+        '      const uint32_t bytes = prds ? prd[i].bytes : dataBytes;\n'
+        '      if (!bytes || bytes > kPrdMax || (bytes & 3) || (address & 3)) return kIOReturnBadArgument;\n'
+        '      table[4 * i] = static_cast<uint32_t> (address);\n'
+        '      table[4 * i + 1] = static_cast<uint32_t> (address >> 32);\n'
+        '      table[4 * i + 2] = 0;\n'
+        '      table[4 * i + 3] = bytes - 1;\n'
+        '      sum += bytes;\n'
+        '    }\n'
+        '    if (sum != dataBytes) return kIOReturnBadArgument;\n'
+        '  }',
+        '  const UfsPrd *effPrd = prd;\n'
+        '  unsigned effPrds = prds;\n'
+        '  UfsPrd stagedPrd[kMaxPrds];\n'
+        '  if (dataBytes > 4096U && !effPrds) {\n'
+        '    // slot.data may span non-contiguous 4K pages; build scatter-gather PRDT via ml_vtophys.\n'
+        '    unsigned sc = 0;\n'
+        '    for (uint32_t at = 0; at < dataBytes; ) {\n'
+        '      const uintptr_t va = reinterpret_cast<uintptr_t> (slot.data) + at;\n'
+        '      const uint32_t pageOff = static_cast<uint32_t> (va & 4095U);\n'
+        '      uint32_t chunk = 4096U - pageOff;\n'
+        '      if (chunk > dataBytes - at) chunk = dataBytes - at;\n'
+        '      const uint64_t pagePa = hostDmaAddress (reinterpret_cast<const void *> (va & ~uintptr_t (4095)));\n'
+        '      if (!pagePa || (pagePa & 4095)) return kIOReturnBadArgument;\n'
+        '      const uint64_t addr = pagePa + pageOff;\n'
+        '      if (sc && stagedPrd[sc - 1].addr + stagedPrd[sc - 1].bytes == addr && stagedPrd[sc - 1].bytes + chunk <= kPrdMax) {\n'
+        '        stagedPrd[sc - 1].bytes += chunk;\n'
+        '      } else {\n'
+        '        if (sc == kMaxPrds) return kIOReturnBadArgument;\n'
+        '        stagedPrd[sc].addr = addr;\n'
+        '        stagedPrd[sc].bytes = chunk;\n'
+        '        ++sc;\n'
+        '      }\n'
+        '      at += chunk;\n'
+        '    }\n'
+        '    effPrd = stagedPrd;\n'
+        '    effPrds = sc;\n'
+        '  }\n'
+        '  const unsigned entries = dataBytes ? (effPrds ? effPrds : 1U) : 0U;\n'
+        '  words[7] = entries | ((kPrdtOffset >> 2) << 16);\n'
+        '  if (dataBytes) {\n'
+        '    uint32_t *table = reinterpret_cast<uint32_t *> (slot.ucd + kPrdtOffset);\n'
+        '    uint64_t sum = 0;\n'
+        '    for (unsigned i = 0; i < entries; ++i) {\n'
+        '      const uint64_t address = effPrds ? effPrd[i].addr : slot.dataPhys;\n'
+        '      const uint32_t bytes = effPrds ? effPrd[i].bytes : dataBytes;\n'
+        '      if (!bytes || bytes > kPrdMax || (bytes & 3) || (address & 3)) return kIOReturnBadArgument;\n'
+        '      table[4 * i] = static_cast<uint32_t> (address);\n'
+        '      table[4 * i + 1] = static_cast<uint32_t> (address >> 32);\n'
+        '      table[4 * i + 2] = 0;\n'
+        '      table[4 * i + 3] = bytes - 1;\n'
+        '      sum += bytes;\n'
+        '    }\n'
+        '    if (sum != dataBytes) return kIOReturnBadArgument;\n'
+        '  }',
+        'RootCommands.h scatter-gather PRDT for non-contiguous bounce buffer',
+    )
     cmds = replace_exact(
         cmds,
         '      IODelay (1);\n',
@@ -464,8 +530,10 @@ def patch_sm8150_ufs(src_dir):
         '          read32 (gHost.hc, 0x30), read32 (gHost.hc, 0x34));',
         'NativeUfs.cpp SM8150 GCC guard and HC log',
     )
-    # Use 1-slot 136 KiB contiguous DMA by default on 4K-page SM8150 (avoids 2.04 MiB / 522-page
-    # cpm_allocate hang during early bsd_init; matches proven UniXNU-nabu; opt-in native-ufs-multislot=1).
+    # Use split 4K-safe DMA allocations (1-page UTRL + 1-page UCD + 128 KiB scatter-gather data)
+    # WITHOUT kIOMemoryPhysicallyContiguous so IOBufferMemoryDescriptor goes straight to
+    # kernel_memory_allocate() and NEVER invokes cpm_allocate()/vm_page_find_contiguous()/mutex_pause(0),
+    # which hangs during early bsd_init() when >1000 4K pages are scanned before timer wakeups are active.
     cpp = replace_exact(
         cpp,
         '  // Smaller regions keep the same layout for their first slots: 16, then 8, then 1.\n'
@@ -482,33 +550,77 @@ def patch_sm8150_ufs(src_dir):
         '    if (!dma) continue;\n'
         '    uint8_t *virt = static_cast<uint8_t *> (dma->getBytesNoCopy ());\n'
         '    IOByteCount contiguous = 0;\n'
-        '    uint64_t phys = dma->getPhysicalSegment (0, &contiguous, kIOMemoryMapperNone);',
-        '  // On 4K-page SM8150, default to 1-slot 136 KiB (34 pages) to avoid 2 MiB+ cpm_allocate hangs.\n'
-        '  uint32_t multiSlot = 0;\n'
-        '  PE_parse_boot_argn ("native-ufs-multislot", &multiSlot, sizeof (multiSlot));\n'
-        '  const uint32_t sizes[3] = { uint32_t (kDmaBytes), uint32_t (kDmaBytesEightSlots), uint32_t (kDmaBytesOneSlot) };\n'
-        '  const unsigned counts[3] = { kRegionSlots, 8, 1 };\n'
-        '  const unsigned firstAttempt = (multiSlot == 1) ? 0 : 2;\n'
-        '  for (unsigned attempt = firstAttempt; attempt < 3 && !gHost.virt; ++attempt) {\n'
-        '    const uint32_t bytes = sizes[attempt];\n'
-        '    if (counts[attempt] > slots && counts[attempt] > 1) continue;\n'
-        '    const vm_size_t allocBytes = round_page (static_cast<vm_size_t> (bytes));\n'
-        '    printf ("NativeUfs: alloc DMA attempt=%u bytes=%lu (wide=%d slots=%u)\\n",\n'
-        '            attempt, static_cast<unsigned long> (allocBytes), static_cast<int> (wide), slots);\n'
-        '    IOBufferMemoryDescriptor *dma = IOBufferMemoryDescriptor::inTaskWithOptions (\n'
-        '      kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |\n'
-        '      static_cast<IOOptionBits> (kIOMemoryMapperNone),\n'
-        '      allocBytes, PAGE_SIZE);\n'
-        '    if (!dma) {\n'
-        '      printf ("NativeUfs: alloc DMA attempt=%u returned null\\n", attempt);\n'
+        '    uint64_t phys = dma->getPhysicalSegment (0, &contiguous, kIOMemoryMapperNone);\n'
+        '    gRootDiagnostic.dma = phys;\n'
+        '    gRootDiagnostic.contiguous = contiguous;\n'
+        '    if (!virt || !phys || (phys & (PAGE_SIZE - 1)) || contiguous < allocBytes || (!wide && phys + allocBytes > 0x100000000ULL)) {\n'
+        '      dma->release ();\n'
         '      continue;\n'
         '    }\n'
-        '    uint8_t *virt = static_cast<uint8_t *> (dma->getBytesNoCopy ());\n'
-        '    IOByteCount contiguous = 0;\n'
-        '    uint64_t phys = dma->getPhysicalSegment (0, &contiguous, kIOMemoryMapperNone);\n'
-        '    printf ("NativeUfs: DMA seg virt=%p phys=%llx contig=%llu\\n",\n'
-        '            virt, static_cast<unsigned long long> (phys), static_cast<unsigned long long> (contiguous));',
-        'NativeUfs.cpp 4K-safe 1-slot DMA default and breadcrumbs',
+        '    gHost.dma = dma; gHost.virt = virt; gHost.phys = phys; gHost.dmaBytes = bytes;\n'
+        '  }\n'
+        '  if (!gHost.virt || !gHost.lock) {\n'
+        '    *why = !gHost.lock ? "dma buffer" : "DMA address/contiguity";\n'
+        '    return false;\n'
+        '  }\n'
+        '  const unsigned regionSlots = gHost.dmaBytes == kDmaBytes ? slots : gHost.dmaBytes == kDmaBytesEightSlots ? (slots < 8 ? slots : 8) : 1;\n'
+        '  hostSlotGeometryRegionA (regionSlots);\n'
+        '  hostSlotsInit (regionSlots, gHost.lock);\n'
+        '  native_ufs_slots = gSlotCount;\n'
+        '  bzero (gHost.virt, gHost.dmaBytes);\n'
+        '  cacheCivac (gHost.virt, gHost.dmaBytes);',
+        '  // Split 4K-safe DMA allocation: 1-page UTRL + 1-page UCD + 128 KiB non-contiguous bounce buffer.\n'
+        '  // Avoids kIOMemoryPhysicallyContiguous -> cpm_allocate() -> vm_page_find_contiguous() -> mutex_pause(0)\n'
+        '  // timer-block hangs during early bsd_init() on 4K-page SM8150.\n'
+        '  static IOBufferMemoryDescriptor *__attribute__ ((unused)) gUcdDma = nullptr, *__attribute__ ((unused)) gDataDma = nullptr;\n'
+        '  const IOOptionBits pageOpts = static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryMapperNone);\n'
+        '  printf ("NativeUfs: alloc split 4K DMA (wide=%d slots=%u)\\n", static_cast<int> (wide), slots);\n'
+        '  IOBufferMemoryDescriptor *utrlDma = IOBufferMemoryDescriptor::inTaskWithOptions (kernel_task, pageOpts, PAGE_SIZE, PAGE_SIZE);\n'
+        '  IOBufferMemoryDescriptor *ucdDma = IOBufferMemoryDescriptor::inTaskWithOptions (kernel_task, pageOpts, PAGE_SIZE, PAGE_SIZE);\n'
+        '  IOBufferMemoryDescriptor *dataDma = IOBufferMemoryDescriptor::inTaskWithOptions (kernel_task, pageOpts, kDataMax, PAGE_SIZE);\n'
+        '  if (!utrlDma || !ucdDma || !dataDma || !gHost.lock) {\n'
+        '    printf ("NativeUfs: split 4K DMA alloc failed utrl=%p ucd=%p data=%p lock=%p\\n", utrlDma, ucdDma, dataDma, gHost.lock);\n'
+        '    if (utrlDma) utrlDma->release ();\n'
+        '    if (ucdDma) ucdDma->release ();\n'
+        '    if (dataDma) dataDma->release ();\n'
+        '    *why = "dma buffer";\n'
+        '    return false;\n'
+        '  }\n'
+        '  uint8_t *utrlVirt = static_cast<uint8_t *> (utrlDma->getBytesNoCopy ());\n'
+        '  uint8_t *ucdVirt = static_cast<uint8_t *> (ucdDma->getBytesNoCopy ());\n'
+        '  uint8_t *dataVirt = static_cast<uint8_t *> (dataDma->getBytesNoCopy ());\n'
+        '  IOByteCount utrlContig = 0, ucdContig = 0, dataContig = 0;\n'
+        '  const uint64_t utrlPhys = utrlDma->getPhysicalSegment (0, &utrlContig, kIOMemoryMapperNone);\n'
+        '  const uint64_t ucdPhys = ucdDma->getPhysicalSegment (0, &ucdContig, kIOMemoryMapperNone);\n'
+        '  const uint64_t dataPhys = dataDma->getPhysicalSegment (0, &dataContig, kIOMemoryMapperNone);\n'
+        '  gRootDiagnostic.dma = utrlPhys;\n'
+        '  gRootDiagnostic.contiguous = utrlContig;\n'
+        '  printf ("NativeUfs: split 4K DMA ok utrl=%llx(%llu) ucd=%llx(%llu) data=%llx(%llu)\\n",\n'
+        '          static_cast<unsigned long long> (utrlPhys), static_cast<unsigned long long> (utrlContig),\n'
+        '          static_cast<unsigned long long> (ucdPhys), static_cast<unsigned long long> (ucdContig),\n'
+        '          static_cast<unsigned long long> (dataPhys), static_cast<unsigned long long> (dataContig));\n'
+        '  if (!utrlVirt || !ucdVirt || !dataVirt || !utrlPhys || !ucdPhys || !dataPhys ||\n'
+        '      (utrlPhys & (PAGE_SIZE - 1)) || (ucdPhys & (PAGE_SIZE - 1)) || (dataPhys & (PAGE_SIZE - 1)) ||\n'
+        '      utrlContig < PAGE_SIZE || ucdContig < PAGE_SIZE || dataContig < PAGE_SIZE ||\n'
+        '      (!wide && (utrlPhys + PAGE_SIZE > 0x100000000ULL || ucdPhys + PAGE_SIZE > 0x100000000ULL || dataPhys + PAGE_SIZE > 0x100000000ULL))) {\n'
+        '    utrlDma->release ();\n'
+        '    ucdDma->release ();\n'
+        '    dataDma->release ();\n'
+        '    *why = "DMA address/contiguity";\n'
+        '    return false;\n'
+        '  }\n'
+        '  gHost.dma = utrlDma; gHost.virt = utrlVirt; gHost.phys = utrlPhys; gHost.dmaBytes = PAGE_SIZE;\n'
+        '  gUcdDma = ucdDma; gDataDma = dataDma;\n'
+        '  bzero (utrlVirt, PAGE_SIZE); cacheCivac (utrlVirt, PAGE_SIZE);\n'
+        '  bzero (ucdVirt, PAGE_SIZE); cacheCivac (ucdVirt, PAGE_SIZE);\n'
+        '  bzero (dataVirt, kDataMax); cacheCivac (dataVirt, kDataMax);\n'
+        '  const unsigned regionSlots = 1;\n'
+        '  for (unsigned e = 0; e < 32; ++e) gEntrySlot[e] = -1;\n'
+        '  gListUncached = false;\n'
+        '  hostSlotGeometry (0, utrlVirt, 0, ucdVirt, ucdPhys, dataVirt, dataPhys);\n'
+        '  hostSlotsInit (1, gHost.lock);\n'
+        '  native_ufs_slots = gSlotCount;',
+        'NativeUfs.cpp split 4K-safe DMA allocation without cpm_allocate',
     )
     cpp = replace_exact(
         cpp,
