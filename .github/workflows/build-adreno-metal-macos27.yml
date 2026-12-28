@@ -83,6 +83,7 @@ jobs:
           git submodule update --init --depth 1 \
             drivers/Adreno740 \
             drivers/AdrenoMetal \
+            drivers/GopFramebuffer \
             kits/AdrenoPM4
           git -C drivers/Adreno740 rev-parse HEAD
           git -C drivers/AdrenoMetal rev-parse HEAD
