@@ -3,3 +3,4 @@ nabu-macos27-hook-stubs.patch
 nabu-kernel-stack-shift.patch
 nabu-ramoops-console.patch
 nabu-source-storage-runtime.patch
+nabu-4k-user-t0sz-47bit.patch
