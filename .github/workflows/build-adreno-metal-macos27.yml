@@ -9,6 +9,7 @@ on:
         options:
           - macos-15
           - macos-26
+          - macos-26-intel
         default: macos-15
       xcode:
         description: Optional Xcode version under /Applications/Xcode_<version>.app (empty uses runner default)
@@ -38,7 +39,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-adreno-metal-macos27-${{ github.ref }}
+  group: build-adreno-metal-macos27-${{ github.ref }}-${{ inputs.runner }}
   cancel-in-progress: false
 
 env:
