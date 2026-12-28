@@ -723,6 +723,160 @@ def patch_sm8150_ufs(src_dir):
     cpp_path.write_text(cpp, encoding='utf-8')
 
 
+def patch_volatile_big_ramblock(ram_dir):
+    """Allow volatile in-RAM writes on >2 GiB packed seeds when persistent UFS store is off (isBig && !direct)."""
+    ram_path = ram_dir / 'NativeRamBlock.cpp'
+    ram = ram_path.read_text(encoding='utf-8')
+    ram = replace_exact(
+        ram,
+        '  SeedDisk big = {};\n'
+        '  bool isBig = false;\n',
+        '  SeedDisk big = {};\n'
+        '  bool isBig = false;\n'
+        '  // Volatile in-RAM page overlay for >2 GiB packed seeds when persistent UFS store is disabled (isBig && !direct).\n'
+        '  struct VolatilePageNode {\n'
+        '    uint64_t index;\n'
+        '    uint8_t *page;\n'
+        '    VolatilePageNode *next;\n'
+        '  };\n'
+        '  static constexpr uint32_t kBigOverlayBuckets = 16384;\n'
+        '  VolatilePageNode **bigOverlay = nullptr;\n'
+        '  uint64_t bigOverlayPages = 0;\n'
+        '  static uint32_t bigOverlayBucket(uint64_t index) {\n'
+        '    return static_cast<uint32_t>((index * 11400714819323198485ULL) >> 50) & (kBigOverlayBuckets - 1);\n'
+        '  }\n'
+        '  uint8_t *findBigOverlayPage(uint64_t index) const {\n'
+        '    if (!bigOverlay) return nullptr;\n'
+        '    for (VolatilePageNode *n = bigOverlay[bigOverlayBucket(index)]; n; n = n->next) {\n'
+        '      if (n->index == index) return n->page;\n'
+        '    }\n'
+        '    return nullptr;\n'
+        '  }\n',
+        'NativeRamBlock.cpp volatile big overlay members',
+    )
+    ram = replace_exact(
+        ram,
+        '  uint64_t actual;bool noMemory=false;\n'
+        '  if(isBig && !direct) {\n'
+        '    // Before the store is attached (APFS probes the disk for its volume UUID long before the kernel asks for the Data volume, which is what\n'
+        '    // attaches the store) a disk this size is read from its seed alone; it has no volatile mode, so writes wait.\n'
+        '    if(buffer->getDirection()==kIODirectionIn) {\n'
+        '      struct SeedReadOps {\n'
+        '        IOMemoryDescriptor *buffer;\n'
+        '        uint64_t copy(uint64_t at,const void *p,uint64_t n){return buffer->writeBytes(at,p,n);}\n'
+        '      } rops={buffer};\n'
+        '      static const uint8_t zero[4096]={};\n'
+        '      uint64_t done=0,offset=block*512;\n'
+        '      while(done<bytes) {\n'
+        '        uint64_t at=offset+done,index=at/4096,skip=at&4095,n=4096-skip;\n'
+        '        if(n>bytes-done)n=bytes-done;\n'
+        '        const uint8_t *page=big.find(index);\n'
+        '        uint64_t got=rops.copy(done,(page?page:zero)+skip,n);\n'
+        '        done+=got;if(got!=n)break;\n'
+        '      }\n'
+        '      __atomic_fetch_add(&native_ram_block_reads,1,__ATOMIC_RELAXED);\n'
+        '      IOReturn early=done==bytes?kIOReturnSuccess:kIOReturnIOError;\n'
+        '      if(early)__atomic_fetch_add(&native_ram_block_failures,1,__ATOMIC_RELAXED);\n'
+        '      IOLockUnlock(gate);\n'
+        '      completion->action(completion->target,completion->parameter,early,done);\n'
+        '      return kIOReturnSuccess;\n'
+        '    }\n'
+        '    IOLockUnlock(gate);return kIOReturnNotReady;\n'
+        '  }\n',
+        '  uint64_t actual;bool noMemory=false;\n'
+        '  if(isBig && !direct) {\n'
+        '    // Volatile RAM-backed sparse overlay for >2 GiB packed seeds when persistent UFS store is off.\n'
+        '    // Reads check bigOverlay first, then fall back to the immutable SeedDisk (or zero).\n'
+        '    // Writes lazily allocate 4 KiB pages into bigOverlay (preserving seed bytes on partial-page writes).\n'
+        '    static const uint8_t zero[4096]={};\n'
+        '    const bool write = buffer->getDirection() == kIODirectionOut;\n'
+        '    uint64_t done = 0, offset = block * 512;\n'
+        '    if (write && !bigOverlay) {\n'
+        '      bigOverlay = static_cast<VolatilePageNode **>(IOMallocZero(kBigOverlayBuckets * sizeof(VolatilePageNode *)));\n'
+        '      if (!bigOverlay) {\n'
+        '        noMemory = true;\n'
+        '      } else {\n'
+        '        IOLog("NativeRamBlock: enabled volatile RAM overlay for %llu GiB seed (storeMode=0)\\n",\n'
+        '              static_cast<unsigned long long>(big.bytes >> 30));\n'
+        '      }\n'
+        '    }\n'
+        '    while (!noMemory && done < bytes) {\n'
+        '      uint64_t at = offset + done, index = at / 4096, skip = at & 4095, n = 4096 - skip;\n'
+        '      if (n > bytes - done) n = bytes - done;\n'
+        '      if (!write) {\n'
+        '        const uint8_t *page = findBigOverlayPage(index);\n'
+        '        if (!page) page = big.find(index);\n'
+        '        uint64_t got = buffer->writeBytes(done, (page ? page : zero) + skip, n);\n'
+        '        if (got > n) break;\n'
+        '        done += got;\n'
+        '        if (got != n) break;\n'
+        '      } else {\n'
+        '        uint8_t *page = findBigOverlayPage(index);\n'
+        '        if (!page) {\n'
+        '          page = static_cast<uint8_t *>(IOMallocZero(4096));\n'
+        '          VolatilePageNode *node = page ? static_cast<VolatilePageNode *>(IOMallocZero(sizeof(VolatilePageNode))) : nullptr;\n'
+        '          if (!page || !node) {\n'
+        '            if (page) IOFree(page, 4096);\n'
+        '            if (node) IOFree(node, sizeof(VolatilePageNode));\n'
+        '            noMemory = true;\n'
+        '            break;\n'
+        '          }\n'
+        '          if (skip != 0 || n < 4096) {\n'
+        '            if (const uint8_t *seedPage = big.find(index)) memcpy(page, seedPage, 4096);\n'
+        '          }\n'
+        '          const uint32_t bkt = bigOverlayBucket(index);\n'
+        '          node->index = index;\n'
+        '          node->page = page;\n'
+        '          node->next = bigOverlay[bkt];\n'
+        '          bigOverlay[bkt] = node;\n'
+        '          ++bigOverlayPages;\n'
+        '          native_ram_block_resident_bytes = big.resident + bigOverlayPages * 4096ULL;\n'
+        '        }\n'
+        '        uint64_t got = buffer->readBytes(done, page + skip, n);\n'
+        '        if (got > n) break;\n'
+        '        done += got;\n'
+        '        if (got != n) break;\n'
+        '      }\n'
+        '    }\n'
+        '    IOReturn status = done == bytes ? kIOReturnSuccess : noMemory ? kIOReturnNoMemory : kIOReturnIOError;\n'
+        '    if (status) __atomic_fetch_add(&native_ram_block_failures, 1, __ATOMIC_RELAXED);\n'
+        '    const uint64_t spent = mach_absolute_time() - entered;\n'
+        '    __atomic_fetch_add(write ? &native_ram_block_writes : &native_ram_block_reads, 1, __ATOMIC_RELAXED);\n'
+        '    __atomic_fetch_add(write ? &native_data_io_writes : &native_data_io_reads, 1, __ATOMIC_RELAXED);\n'
+        '    __atomic_fetch_add(write ? &native_data_io_write_bytes : &native_data_io_read_bytes, bytes, __ATOMIC_RELAXED);\n'
+        '    __atomic_fetch_add(write ? &native_data_io_write_ticks : &native_data_io_read_ticks, spent, __ATOMIC_RELAXED);\n'
+        '    __atomic_fetch_add(&native_data_io_gate_ticks, gated - entered, __ATOMIC_RELAXED);\n'
+        '    for (uint64_t seen = __atomic_load_n(&native_data_io_max_ticks, __ATOMIC_RELAXED); spent > seen &&\n'
+        '         !__atomic_compare_exchange_n(&native_data_io_max_ticks, &seen, spent, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED);) {}\n'
+        '    IOLockUnlock(gate);\n'
+        '    completion->action(completion->target, completion->parameter, status, done);\n'
+        '    return kIOReturnSuccess;\n'
+        '  }\n',
+        'NativeRamBlock.cpp volatile big overlay read/write',
+    )
+    ram = replace_exact(
+        ram,
+        '  if (isBig) {\n'
+        '    for (uint64_t k = 0; k < big.count; ++k) IOFree(big.page[k], 4096);\n',
+        '  if (bigOverlay) {\n'
+        '    for (uint32_t b = 0; b < kBigOverlayBuckets; ++b) {\n'
+        '      for (VolatilePageNode *n = bigOverlay[b]; n; ) {\n'
+        '        VolatilePageNode *next = n->next;\n'
+        '        if (n->page) IOFree(n->page, 4096);\n'
+        '        IOFree(n, sizeof(VolatilePageNode));\n'
+        '        n = next;\n'
+        '      }\n'
+        '    }\n'
+        '    IOFree(bigOverlay, kBigOverlayBuckets * sizeof(VolatilePageNode *));\n'
+        '    bigOverlay = nullptr; bigOverlayPages = 0;\n'
+        '  }\n'
+        '  if (isBig) {\n'
+        '    for (uint64_t k = 0; k < big.count; ++k) IOFree(big.page[k], 4096);\n',
+        'NativeRamBlock.cpp volatile big overlay free',
+    )
+    ram_path.write_text(ram, encoding='utf-8')
+
+
 def find_objcopy():
     extra = ('/opt/homebrew/opt/llvm/bin', '/opt/homebrew/opt/lld/bin',
              '/usr/local/opt/llvm/bin', '/usr/local/opt/lld/bin')
@@ -910,7 +1064,14 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
 
     verified_root_dir = tree / 'kits/VerifiedRoot'
     virtio_block_dir = tree / 'drivers/VirtioMmioBlock'
-    ram_source = tree / 'drivers/RamBlock/NativeRamBlock.cpp'
+    ram_upstream = tree / 'drivers/RamBlock'
+    if not (ram_upstream / 'NativeRamBlock.cpp').is_file():
+        parser.error(f'RamBlock not found at {ram_upstream}')
+    ram_work = out / 'ram-src'
+    shutil.rmtree(ram_work, ignore_errors=True)
+    shutil.copytree(ram_upstream, ram_work, ignore=shutil.ignore_patterns('.git', 'Test'))
+    patch_volatile_big_ramblock(ram_work)
+    ram_source = ram_work / 'NativeRamBlock.cpp'
     includes = ['-I', str(out / 'headers/include'), '-I', str(verified_root_dir / 'include'),
                 '-I', str(virtio_block_dir), '-I', str(tree / '.cache/xnu-work/osfmk')]
     flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',
