@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -1597,10 +1597,49 @@
+@@ -1597,10 +1597,60 @@
  #if !CONFIG_NETBOOT
  int
  netboot_root(void);
@@ -43,8 +43,19 @@ diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 +
 +void native_exit_trace(int pid, const char *name, int status);
 +void
-+native_exit_trace(int pid __unused, const char *name __unused, int status __unused)
++native_exit_trace(int pid, const char *name, int status)
 +{
++	static int exit_trace_count = 0;
++
++	if (name == NULL || exit_trace_count >= 64) {
++		return;
++	}
++	if (strcmp(name, "WindowServer") == 0 ||
++	    strcmp(name, "loginwindow") == 0 ||
++	    strcmp(name, "launchd") == 0) {
++		exit_trace_count++;
++		printf("nabu-exit: %s[%d] status=0x%x\n", name, pid, status);
++	}
 +}
 +
 +#if !(defined(XNU_OWNER_ROOT_AUDIT) && XNU_OWNER_ROOT_AUDIT)
