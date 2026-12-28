@@ -808,7 +808,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 index c61d7c2..bd5807d 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -1276,6 +1276,143 @@ handle_uncategorized(arm_saved_state_t *state)
+@@ -1276,6 +1276,171 @@ handle_uncategorized(arm_saved_state_t *state)
  
  	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
  
@@ -818,12 +818,22 @@ index c61d7c2..bd5807d 100644
 +	 * Hint-space PAC instructions execute as native NOPs; non-hint PAC
 +	 * instructions trap here (ESR_EC_UNCATEGORIZED) for EL0 (EL1 uses the
 +	 * recursion-free pure-assembly fast-path in locore.s).
++	 *
++	 * IMPORTANT (HAS_APPLE_PAC): pc, cpsr, lr, x16, and x17 are covered by
++	 * ss_64.jophash. Stage any updates to pc/lr/x16/x17 and commit via
++	 * MANIPULATE_SIGNED_THREAD_STATE() so ml_check_signed_state() on
++	 * exception_return never panics with JOP Hash Mismatch Detected.
 +	 */
-+	{
++	if (is_saved_state64(state)) {
 +		arm_saved_state64_t *ss64 = saved_state64(state);
 +		uint64_t pc = ss64->pc;
++		uint64_t new_pc = pc + 4;
++		uint64_t new_lr = ss64->lr;
++		uint64_t new_x16 = ss64->x[16];
++		uint64_t new_x17 = ss64->x[17];
 +		bool is_kern = PSR64_IS_KERNEL(get_saved_state_cpsr(state));
 +		uint32_t insn = instr;
++		bool handled = false;
 +
 +#define SW_PAC_CANON_INST(v) (((v) & (1ULL << 55)) ? ((v) | 0xFF00000000000000ULL) : ((v) & 0x00FFFFFFFFFFFFFFULL))
 +#define SW_PAC_CANON_DATA(v) (((v) & (1ULL << 55)) ? ((v) | 0xFF00000000000000ULL) : ((v) & 0xFF00FFFFFFFFFFFFULL))
@@ -832,7 +842,9 @@ index c61d7c2..bd5807d 100644
 +	uint64_t _v = (val); \
 +	if ((r) == 31) { if (sp_ok) ss64->sp = _v; } \
 +	else if ((r) == 29) ss64->fp = _v; \
-+	else if ((r) == 30) ss64->lr = _v; \
++	else if ((r) == 30) new_lr = _v; \
++	else if ((r) == 16) new_x16 = _v; \
++	else if ((r) == 17) new_x17 = _v; \
 +	else ss64->x[(r)] = _v; \
 +} while (0)
 +
@@ -845,12 +857,11 @@ index c61d7c2..bd5807d 100644
 +				bool is_data = (op >= 0x10U) ? ((op & 1U) != 0) : ((op & 2U) != 0);
 +				uint64_t v = SW_PAC_GET(rd, false);
 +				SW_PAC_SET(rd, is_data ? SW_PAC_CANON_DATA(v) : SW_PAC_CANON_INST(v), false);
-+				ss64->pc = pc + 4;
-+				return;
++				handled = true;
 +			}
 +		}
 +		/* 2. PACGA Xd, Xn, Xm (identical mix to SW_PACGA in locore.s / machine_routines_asm.s) */
-+		if ((insn & 0xFFE0FC00U) == 0x9AC03000U) {
++		else if ((insn & 0xFFE0FC00U) == 0x9AC03000U) {
 +			unsigned int rd = insn & 0x1FU;
 +			unsigned int rn = (insn >> 5) & 0x1FU;
 +			unsigned int rm = (insn >> 16) & 0x1FU;
@@ -862,27 +873,26 @@ index c61d7c2..bd5807d 100644
 +			h ^= (h >> 29) | (h << 35);
 +			h ^= (xm >> 3);
 +			SW_PAC_SET(rd, h & 0xFFFFFFFF00000000ULL, false);
-+			ss64->pc = pc + 4;
-+			return;
++			handled = true;
 +		}
 +		/* 3. RETAA / RETAB */
-+		if (insn == 0xD65F0BFFU || insn == 0xD65F0FFFU) {
-+			ss64->pc = SW_PAC_CANON_INST(ss64->lr);
-+			return;
++		else if (insn == 0xD65F0BFFU || insn == 0xD65F0FFFU) {
++			new_pc = SW_PAC_CANON_INST(ss64->lr);
++			handled = true;
 +		}
 +		/* 4. BRAA* / BLRAA* / BRAB* / BLRAB* */
-+		if (((insn & 0xFFDFF81FU) == 0xD61F081FU) || ((insn & 0xFFDFF800U) == 0xD71F0800U)) {
++		else if (((insn & 0xFFDFF81FU) == 0xD61F081FU) || ((insn & 0xFFDFF800U) == 0xD71F0800U)) {
 +			unsigned int rn = (insn >> 5) & 0x1FU;
 +			bool is_link = ((insn >> 21) & 1U) != 0;
 +			uint64_t target = SW_PAC_CANON_INST(SW_PAC_GET(rn, false));
 +			if (is_link) {
-+				ss64->lr = pc + 4;
++				new_lr = pc + 4;
 +			}
-+			ss64->pc = target;
-+			return;
++			new_pc = target;
++			handled = true;
 +		}
 +		/* 5. LDRAA / LDRAB */
-+		if ((insn & 0xFF200400U) == 0xF8200400U) {
++		else if ((insn & 0xFF200400U) == 0xF8200400U) {
 +			unsigned int rt = insn & 0x1FU;
 +			unsigned int rn = (insn >> 5) & 0x1FU;
 +			bool wback = ((insn >> 11) & 1U) != 0;
@@ -901,46 +911,64 @@ index c61d7c2..bd5807d 100644
 +					SW_PAC_SET(rn, addr, true);
 +				}
 +				SW_PAC_SET(rt, val, false);
-+				ss64->pc = pc + 4;
-+				return;
++				handled = true;
 +			}
 +		}
 +		/* 6. MSR DIT, #imm -> NOP */
-+		if ((insn & 0xFFFFF0FFU) == 0xD503405FU) {
-+			ss64->pc = pc + 4;
-+			return;
++		else if ((insn & 0xFFFFF0FFU) == 0xD503405FU) {
++			handled = true;
 +		}
 +		/* 7. SB (0xD50330FF) -> dsb sy; isb */
-+		if (insn == 0xD50330FFU) {
++		else if (insn == 0xD50330FFU) {
 +			__asm__ volatile("dsb sy; isb" ::: "memory");
-+			ss64->pc = pc + 4;
-+			return;
++			handled = true;
 +		}
 +		/* 8. MRS/MSR Xt, DIT & S3_5_C15_C2_6 -> RAZ/WI */
-+		if (((insn & 0xFFDFFFE0U) == 0xD51B42A0U) ||
++		else if (((insn & 0xFFDFFFE0U) == 0xD51B42A0U) ||
 +		    (is_kern && (insn & 0xFFDFFFE0U) == 0xD51DF2C0U)) {
 +			if ((insn & 0x00200000U) != 0) {
 +				SW_PAC_SET(insn & 0x1FU, 0ULL, false);
 +			}
-+			ss64->pc = pc + 4;
-+			return;
++			handled = true;
 +		}
 +		/* 9. MRS Xt, APIA/APIB/APDA/APDB/APGA Key EL1 -> RAZ */
-+		if (is_kern &&
++		else if (is_kern &&
 +		    (((insn & 0xFFFFFF80U) == 0xD5382100U) ||
 +		     ((insn & 0xFFFFFF80U) == 0xD5382200U) ||
 +		     ((insn & 0xFFFFFFC0U) == 0xD5382300U))) {
 +			SW_PAC_SET(insn & 0x1FU, 0ULL, false);
-+			ss64->pc = pc + 4;
-+			return;
++			handled = true;
 +		}
 +		/* 10. FEAT_SHA3 EOR3.16B / BCAX.16B */
-+		if ((insn & 0xFFC08000U) == 0xCE000000U) {
++		else if ((insn & 0xFFC08000U) == 0xCE000000U) {
 +			extern int arm82_sw_emul_eor3_bcax(uint32_t);
 +			if (arm82_sw_emul_eor3_bcax(insn)) {
-+				ss64->pc = pc + 4;
-+				return;
++				handled = true;
 +			}
++		}
++
++		if (handled) {
++#if defined(HAS_APPLE_PAC)
++			MANIPULATE_SIGNED_THREAD_STATE(state,
++			    "mov	x1, %[new_pc]			\n"
++			    "mov	x3, %[new_lr]			\n"
++			    "mov	x4, %[new_x16]			\n"
++			    "mov	x5, %[new_x17]			\n"
++			    "str	x1, [x0, %[SS64_PC]]		\n"
++			    "str	x3, [x0, %[SS64_LR]]		\n"
++			    "stp	x4, x5, [x0, %[SS64_X16]]	\n",
++			    [new_pc] "r"(new_pc),
++			    [new_lr] "r"(new_lr),
++			    [new_x16] "r"(new_x16),
++			    [new_x17] "r"(new_x17)
++			    );
++#else
++			ss64->pc = new_pc;
++			ss64->lr = new_lr;
++			ss64->x[16] = new_x16;
++			ss64->x[17] = new_x17;
++#endif /* HAS_APPLE_PAC */
++			return;
 +		}
 +#undef SW_PAC_CANON_INST
 +#undef SW_PAC_CANON_DATA
