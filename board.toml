@@ -228,6 +228,7 @@ kernel_args = [
   "offline-legacy-validate=1", "offline-legacy-transfer=1",
   "offline-legacy-cpu-present=1", "offline-legacy-phase=4",
   "offline-key-events=1", "aks=1", "aks-sls=3", "acm_fastsim=1", "fb-bgra=1",
+  "apfs-boot-shim=1",
   "nabu-touch=1",
   "armcpu-self-ipi=1", "timebase-hz=19200000",
 ]
@@ -240,5 +241,17 @@ chip_id = "6050"
 owned_memory_size = "0x140000000"
 owned_memory_excluded_ranges = 64
 
+[os_overrides."macos-27.3-26C5035r".payload.runtime]
+tool = "scripts/build-boot-runtime.py"
+target = "macos27"
+build = "26C5035r"
+gpu_addon = true
+data_seed_tool = "scripts/make-macos-data-seed.py"
+skip_setup = true
+data_gib = 210
+trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
+# The owner apfs_boot_util for the read-only root container (launchd mount-phase-1/2), with apfs-boot-shim=1.
+boot_shims = true
+
 [os_overrides."macos-27.3-26C5035r"]
-remove = ["payload.install", "payload.runtime"]
+remove = ["payload.install"]

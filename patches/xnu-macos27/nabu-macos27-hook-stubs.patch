@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -1597,10 +1597,51 @@
+@@ -1597,10 +1597,49 @@
  #if !CONFIG_NETBOOT
  int
  netboot_root(void);
@@ -51,5 +51,3 @@ diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 +volatile int native_owner_root_accepted = 0;
 +volatile dev_t native_owner_root_mount_device = NODEV;
 +#endif
-+
-+volatile int native_gpu_addon_stage = 0;
