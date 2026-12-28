@@ -218,7 +218,7 @@ text_fixups = [
   "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
 ]
 kernel_args = [
-  "-v", "vc-text=1", "serial=3", "debug=0x14e", "cpus=8",
+  "-v", "serial=3", "debug=0x14e", "cpus=8", "smp=1",
   "kt_fixed_zones=120", "-no_slto_panic",
   "use_contiguous_hint=0",
   "native-source-storage=1", "native-ufs-root=1",

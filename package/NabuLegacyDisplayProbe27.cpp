@@ -309,6 +309,14 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
     native_legacy_swap_validation_reason = reason;
     native_legacy_swap_request = (uintptr_t)request;
     native_legacy_swap_surface = (uintptr_t)surface;
+    {
+        static uint32_t logCount;
+        const uint32_t n = __atomic_fetch_add(&logCount, 1u, __ATOMIC_RELAXED);
+        if (n < 16) {
+            printf("nabu-fb: swap-val #%u accepted=%u reason=%u req=%p surf=%p\n",
+                   n + 1, (unsigned)accepted, reason, request, surface);
+        }
+    }
     native_legacy_swap_validation_checkpoint(accepted, reason, request, surface);
 }
 
@@ -336,6 +344,14 @@ __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status, 
     native_legacy_transfer_status = status;
     native_legacy_transfer_request = (uintptr_t)request;
     native_legacy_transfer_bytes = bytes;
+    {
+        static uint32_t logCount;
+        const uint32_t n = __atomic_fetch_add(&logCount, 1u, __ATOMIC_RELAXED);
+        if (n < 16) {
+            printf("nabu-fb: transfer #%u status=0x%x req=%p bytes=%llu\n",
+                   n + 1, (unsigned)status, request, (unsigned long long)bytes);
+        }
+    }
 }
 
 bool native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride,
@@ -379,16 +395,34 @@ void native_legacy_registration_observed(IOService *display) {
 }
 
 void native_legacy_client_enter(task_t task, uint32_t type) {
+    const int pid = task ? proc_pid((proc_t)get_bsdtask_info(task)) : 0;
     native_legacy_client_calls = native_legacy_client_calls + 1;
     native_legacy_client_task = (uintptr_t)task;
     native_legacy_client_type = type;
-    native_legacy_client_pid = task ? proc_pid((proc_t)get_bsdtask_info(task)) : 0;
+    native_legacy_client_pid = pid;
+    {
+        static uint32_t logCount;
+        const uint32_t n = __atomic_fetch_add(&logCount, 1u, __ATOMIC_RELAXED);
+        if (n < 16) {
+            printf("nabu-fb: client-enter #%u pid=%d type=%u task=%p\n",
+                   n + 1, pid, type, (void *)task);
+        }
+    }
 }
 
 void native_legacy_client_observed(IOReturn status, IOUserClient *client) {
+    const char *cls = client ? client->getMetaClass()->getClassName() : nullptr;
     native_legacy_client_status = status;
     native_legacy_client_object = (uintptr_t)client;
-    if (client) strlcpy(native_legacy_client_class, client->getMetaClass()->getClassName(), sizeof(native_legacy_client_class));
+    if (cls) strlcpy(native_legacy_client_class, cls, sizeof(native_legacy_client_class));
+    {
+        static uint32_t logCount;
+        const uint32_t n = __atomic_fetch_add(&logCount, 1u, __ATOMIC_RELAXED);
+        if (n < 16) {
+            printf("nabu-fb: client-obs #%u status=0x%x class=%s obj=%p\n",
+                   n + 1, (unsigned)status, cls ? cls : "(null)", (void *)client);
+        }
+    }
     native_legacy_client_checkpoint();
 }
 
