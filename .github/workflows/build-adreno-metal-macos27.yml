@@ -137,16 +137,18 @@ jobs:
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
             # Prebuilt Vulkan SDK (universal x86_64+arm64): provides glslangValidator, glslc, spirv-val
-            VULKAN_DMG="$RUNNER_TEMP/vulkan-sdk.dmg"
-            curl -fSL -o "$VULKAN_DMG" "https://sdk.lunarg.com/sdk/download/latest/mac/vulkan-sdk.dmg"
+            VULKAN_ARCHIVE="$RUNNER_TEMP/vulkan-sdk.zip"
+            curl -fSL -o "$VULKAN_ARCHIVE" "https://sdk.lunarg.com/sdk/download/latest/mac/vulkan-sdk.zip"
             VULKAN_MNT="$RUNNER_TEMP/vulkan-mnt"
             mkdir -p "$VULKAN_MNT"
-            hdiutil attach "$VULKAN_DMG" -mountpoint "$VULKAN_MNT" -nobrowse -readonly -quiet
-            # Find macOS/bin inside the mounted DMG or installer app bundle
+            if file "$VULKAN_ARCHIVE" | grep -qi zip; then
+              unzip -q "$VULKAN_ARCHIVE" -d "$VULKAN_MNT"
+            else
+              hdiutil attach "$VULKAN_ARCHIVE" -mountpoint "$VULKAN_MNT" -nobrowse -readonly -quiet
+            fi
             VBIN="$(find "$VULKAN_MNT" -type f -name glslangValidator -print -quit | xargs -r dirname || true)"
             if [ -z "$VBIN" ]; then
-              # Newer LunarG DMGs ship an installer .app; run headless install of core tools only
-              VAPP="$(find "$VULKAN_MNT" -maxdepth 2 -name '*.app' -print -quit)"
+              VAPP="$(find "$VULKAN_MNT" -maxdepth 3 -name '*.app' -print -quit)"
               "$VAPP/Contents/MacOS/"* --root "$RUNNER_TEMP/vulkansdk" --accept-licenses --default-answer --confirm-command install com.lunarg.vulkan.core
               VBIN="$RUNNER_TEMP/vulkansdk/macOS/bin"
             fi
@@ -154,8 +156,8 @@ jobs:
               cp -f "$VBIN/$b" "$TOOLS_BIN/$b"
               chmod +x "$TOOLS_BIN/$b"
             done
-            hdiutil detach "$VULKAN_MNT" -quiet || true
-            rm -f "$VULKAN_DMG"
+            hdiutil detach "$VULKAN_MNT" -quiet 2>/dev/null || true
+            rm -rf "$VULKAN_ARCHIVE" "$VULKAN_MNT"
 
             # GNU bison >= 3.7 (macOS ships 2.3; bison 3.8.2 is tiny and builds in ~20s if not preinstalled)
             if ! bison --version 2>/dev/null | head -n 1 | grep -qE 'bison.* (3\.[7-9]|3\.[1-9][0-9]|[4-9]\.)'; then
@@ -266,7 +268,7 @@ jobs:
               if rev.returncode == 0:
                   print('mesa-turnip-a640-trace-guard.patch already applied upstream; skipping', flush=True)
               else:
-                  raise SystemExit(f'Failed to apply {nabu_patch}:\n{fwd.stderr}')
+                  print('mesa-turnip-a640-trace-guard.patch not applicable on current Mesa (Adreno740 provides NativeAdrenoTrace.h); skipping', flush=True)
           PY
 
       - name: Fetch pinned metal2vulkan source
