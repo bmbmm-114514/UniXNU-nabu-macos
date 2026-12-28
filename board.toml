@@ -228,7 +228,7 @@ kernel_args = [
   "offline-legacy-validate=1", "offline-legacy-transfer=1",
   "offline-legacy-cpu-present=1", "offline-legacy-phase=4",
   "offline-key-events=1", "aks=1", "aks-sls=3", "acm_fastsim=1", "fb-bgra=1",
-  "apfs-boot-shim=1",
+  "apfs-boot-shim=1", "no-lc=1", "cs-lazy=1",
   "nabu-touch=1",
   "armcpu-self-ipi=1", "timebase-hz=19200000",
 ]
