@@ -71,6 +71,7 @@ extern "C" void native_source_storage_start(void)
     status = OSKextLoadKextWithIdentifier("com.apple.filesystems.apfs");
     if (status != kOSReturnSuccess)
         panic("SourceStorage: APFS load failed %x", status);
+    printf("SourceStorage: APFS loaded, registering metaclasses\n");
 
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) panic("SourceStorage: cannot begin class registration");
@@ -80,10 +81,12 @@ extern "C" void native_source_storage_start(void)
     status = OSMetaClass::postModLoad(handle);
     if (status != kOSReturnSuccess)
         panic("SourceStorage: class registration failed %x", status);
+    printf("SourceStorage: metaclasses registered, waiting for IOPlatformExpertDevice\n");
 
     OSDictionary *matching = IOService::serviceMatching("IOPlatformExpertDevice");
     IOService *provider = matching ? IOService::waitForMatchingService(matching, 5000000000ULL) : nullptr;
     if (!provider) panic("SourceStorage: platform root unavailable");
+    printf("SourceStorage: platform provider=%p, starting NativeUfs\n", provider);
 
     storageDriver = native_ufs_source_create();
     if (!storageDriver) panic("SourceStorage: cannot allocate UFS service");

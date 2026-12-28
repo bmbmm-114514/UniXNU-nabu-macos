@@ -220,6 +220,111 @@ def patch_sm8150_ufs(src_dir):
         'static unsigned logMode (void) { return 0; }',
         'NativeUfs.cpp logMode read-only',
     )
+    # SM8150 UFS is not hardware dma-coherent; keep Stage-1 coherence probe off unless native-ufs-coherent=1
+    cpp = replace_exact(
+        cpp,
+        'static bool ufsCoherenceWanted (void)\n'
+        '{\n'
+        '  uint32_t wanted = 1;\n'
+        '  if (PE_parse_boot_argn ("native-ufs-coherent", &wanted, sizeof (wanted)) && wanted == 0) return false;\n'
+        '  return true;\n'
+        '}',
+        'static bool ufsCoherenceWanted (void)\n'
+        '{\n'
+        '  uint32_t wanted = 0;\n'
+        '  PE_parse_boot_argn ("native-ufs-coherent", &wanted, sizeof (wanted));\n'
+        '  return wanted == 1;\n'
+        '}',
+        'NativeUfs.cpp ufsCoherenceWanted default off on SM8150',
+    )
+    # Keep WriteBooster flag mutation off by default during read-only bring-up (enable via native-ufs-wb=1)
+    cpp = replace_exact(
+        cpp,
+        '  uint32_t wbWanted = 1;\n'
+        '  PE_parse_boot_argn ("native-ufs-wb", &wbWanted, sizeof (wbWanted));',
+        '  uint32_t wbWanted = 0;\n'
+        '  PE_parse_boot_argn ("native-ufs-wb", &wbWanted, sizeof (wbWanted));',
+        'NativeUfs.cpp hostConfigureWriteBooster default off',
+    )
+    # Check SM8150 GCC UFS power/bus clocks before touching UFS_HC_BASE, and emit printf breadcrumbs
+    cpp = replace_exact(
+        cpp,
+        '  gRootDiagnostic.stage = "controller map";\n'
+        '  gHost.hc = mapPhys (UFS_HC_BASE, UFS_HC_SIZE, gHost.hcMap);\n'
+        '  if (!gHost.hc) {\n'
+        '    *why = "controller map";\n'
+        '    return false;\n'
+        '  }',
+        '  gRootDiagnostic.stage = "GCC clock check";\n'
+        '  {\n'
+        '    OSSharedPtr<IOMemoryMap> gccMap;\n'
+        '    uintptr_t gcc = mapPhys (GCC_BASE + 0x77000, 0x1000, gccMap);\n'
+        '    if (!gcc) {\n'
+        '      printf ("NativeUfs: GCC map failed\\n");\n'
+        '      *why = "GCC map";\n'
+        '      return false;\n'
+        '    }\n'
+        '    uint32_t gdsc = read32 (gcc, GCC_UFS_PHY_GDSCR - 0x77000);\n'
+        '    uint32_t axi = read32 (gcc, GCC_UFS_PHY_AXI_ENABLE - 0x77000);\n'
+        '    uint32_t ahb = read32 (gcc, GCC_UFS_PHY_AHB_ENABLE - 0x77000);\n'
+        '    printf ("NativeUfs: SM8150 GCC gdsc=%08x axi=%08x ahb=%08x\\n", gdsc, axi, ahb);\n'
+        '    if (!(gdsc & 0x80000000U) || !(axi & 1U) || !(ahb & 1U)) {\n'
+        '      *why = "UFS GCC clocks unavailable";\n'
+        '      return false;\n'
+        '    }\n'
+        '  }\n'
+        '  gRootDiagnostic.stage = "controller map";\n'
+        '  gHost.hc = mapPhys (UFS_HC_BASE, UFS_HC_SIZE, gHost.hcMap);\n'
+        '  if (!gHost.hc) {\n'
+        '    *why = "controller map";\n'
+        '    return false;\n'
+        '  }\n'
+        '  printf ("NativeUfs: HC mapped cap=%08x ver=%08x hcs=%08x hce=%08x\\n",\n'
+        '          read32 (gHost.hc, 0x00), read32 (gHost.hc, 0x08),\n'
+        '          read32 (gHost.hc, 0x30), read32 (gHost.hc, 0x34));',
+        'NativeUfs.cpp SM8150 GCC guard and HC log',
+    )
+    cpp = replace_exact(
+        cpp,
+        '  if (!hostStopQueue (why)) return false;\n'
+        '  // Reserve top context bank (banks - 1) exclusively for SmmuBypass.h shared bypass streams\n'
+        '  // (TouchProbe, AudioProbe, BluetoothProbe); UFS and Wi-Fi take dedicated Stage-1 banks from banks - 2 downward.\n'
+        '  smmuBypassStream (0x300, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes, 1);',
+        '  printf ("NativeUfs: DMA phys=%llx bytes=%u, stopping queue + SMMU\\n",\n'
+        '          static_cast<unsigned long long> (gHost.phys), gHost.dmaBytes);\n'
+        '  if (!hostStopQueue (why)) return false;\n'
+        '  // Reserve top context bank (banks - 1) exclusively for SmmuBypass.h shared bypass streams\n'
+        '  // (TouchProbe, AudioProbe, BluetoothProbe); UFS and Wi-Fi take dedicated Stage-1 banks from banks - 2 downward.\n'
+        '  smmuBypassStream (0x300, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes, 1);\n'
+        '  printf ("NativeUfs: SMMU ok bank=%u slot=%u\\n", report[0] >> 16, report[0] & 0xffffU);',
+        'NativeUfs.cpp SMMU breadcrumbs',
+    )
+    cpp = replace_exact(
+        cpp,
+        '  if (hostNop () != kIOReturnSuccess) {\n'
+        '    gHost.ready = false;\n'
+        '    *why = "NOP OUT";\n'
+        '    return false;\n'
+        '  }',
+        '  if (hostNop () != kIOReturnSuccess) {\n'
+        '    gHost.ready = false;\n'
+        '    *why = "NOP OUT";\n'
+        '    return false;\n'
+        '  }\n'
+        '  printf ("NativeUfs: NOP OUT ok\\n");',
+        'NativeUfs.cpp NOP OUT breadcrumb',
+    )
+    cpp = replace_exact(
+        cpp,
+        '  PE_parse_boot_argn ("native-ufs-probe", &probe, sizeof (probe));\n'
+        '  PE_parse_boot_argn ("native-ufs-root", &rootMode, sizeof (rootMode));\n'
+        '  native_ufs_probe_requested = probe != 0;',
+        '  PE_parse_boot_argn ("native-ufs-probe", &probe, sizeof (probe));\n'
+        '  PE_parse_boot_argn ("native-ufs-root", &rootMode, sizeof (rootMode));\n'
+        '  native_ufs_probe_requested = probe != 0;\n'
+        '  printf ("NativeUfs: start provider=%p probe=%u root=%u\\n", provider, probe, rootMode);',
+        'NativeUfs.cpp start breadcrumb',
+    )
     # Log SM8150 host bring-up summary + LUN 0 capacity
     cpp = replace_exact(
         cpp,
@@ -227,13 +332,14 @@ def patch_sm8150_ufs(src_dir):
         '      hostConfigureAutoHibern8 ();\n'
         '      hostConfigureWriteBooster ();\n'
         '      return true;',
+        '      printf ("NativeUfs: LUN0 ready, enabling IRQ/AH8/WB\\n");\n'
         '      hostEnableInterrupt ();\n'
         '      hostConfigureAutoHibern8 ();\n'
         '      hostConfigureWriteBooster ();\n'
-        '      IOLog ("NativeUfs: SM8150 host ready cap=%08x ver=%08x hcs=%08x slots=%u smmu_bank=%u smmu_slot=%u coherent=%d irq_mode=%u\\n",\n'
-        '             read32 (gHost.hc, 0x00), read32 (gHost.hc, 0x08), read32 (gHost.hc, 0x30),\n'
-        '             native_ufs_slots, gUfsSmmuBank, gRootDiagnostic.smmuSlot,\n'
-        '             static_cast<int> (gUfsCoherentProbed), native_ufs_irq_mode);\n'
+        '      printf ("NativeUfs: SM8150 host ready cap=%08x ver=%08x hcs=%08x slots=%u smmu_bank=%u smmu_slot=%u coherent=%d irq_mode=%u\\n",\n'
+        '              read32 (gHost.hc, 0x00), read32 (gHost.hc, 0x08), read32 (gHost.hc, 0x30),\n'
+        '              native_ufs_slots, gUfsSmmuBank, gRootDiagnostic.smmuSlot,\n'
+        '              static_cast<int> (gUfsCoherentProbed), native_ufs_irq_mode);\n'
         '      return true;',
         'NativeUfs.cpp host ready log',
     )
