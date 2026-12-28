@@ -40,4 +40,8 @@
 
 &ufs { status = "okay"; };
 &ufs_smmu { status = "okay"; };
+&gpu { status = "okay"; };
+&gmu { status = "okay"; };
+&gpu_smmu { status = "okay"; };
+&gpucc { status = "okay"; };
 &gcc { status = "okay"; };

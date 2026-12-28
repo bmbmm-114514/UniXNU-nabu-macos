@@ -32,9 +32,23 @@ extern "C" volatile uint32_t native_adreno_pool_mib;
 /* Publication path. The diagnostic archive links none of these objects, so
  * they must not be referenced there. */
 #include "NativeAdrenoIntegration.h"
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" IOReturn native_gop_handoff_call(uint32_t,task_t,const void *,size_t,void *,size_t);
+extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void);
+static IOReturn nabuMacosDisplayCall(uint32_t op,task_t task,const void *,const void *in,
+    size_t inSize,void *out,size_t outSize)
+{
+    return native_gop_handoff_call(op,task,in,inSize,out,outSize);
+}
+static IOMemoryDescriptor *nabuMacosDisplayMemory(task_t,const void *)
+{
+    return native_gop_handoff_memory();
+}
+#else
 extern "C" IOReturn nabu_gpu_scanout_display_call(uint32_t,task_t,const void *,const void *,size_t,void *,size_t);
 extern "C" IOMemoryDescriptor *nabu_gpu_scanout_display_memory(task_t,const void *);
 extern "C" void nabu_gpu_scanout_display_close(const void *);
+#endif
 extern "C" IOReturn native_adreno_initialize_classes(void);
 extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *,NativeAdrenoSubmit *,NativeAdrenoRing *,
     const NativeAdrenoRingClock *,const NativeAdrenoTimer *,const NativeAdrenoAbiDeviceInfo *,uint32_t,uint32_t);
@@ -69,6 +83,7 @@ extern volatile uint64_t native_adreno_import_diag[10];
 extern volatile uint32_t native_adreno_import_stage;
 extern volatile uint64_t native_adreno_import_fail_pa,native_adreno_import_fail_offset;
 extern volatile uint32_t native_adreno_method_stats[20][4];
+#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
 extern void (*nabu_log_probe_poll)(void);
 extern void (*nabu_log_probe_process_snapshot)(uint32_t *);
 /* Secondary-core bring-up evidence written by the linked ArmCpu (sheng-smp=1) and the
@@ -86,8 +101,11 @@ extern unsigned int real_ncpus;
 extern uint32_t processor_avail_count;
 unsigned int ml_get_cpu_count(void);
 unsigned int ml_get_cluster_count(void);
+#endif
 }
+#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
 extern "C" void nabu_capture_append(const char *,unsigned);
+#endif
 #endif
 extern "C" {
 volatile uint64_t native_adreno_fence_phys=0;
@@ -95,7 +113,7 @@ volatile uint32_t native_adreno_a6xx_stats[24];
 }
 
 namespace {
-#if defined(NABU_GPU_METAL) && NABU_GPU_METAL
+#if defined(NABU_GPU_METAL) && NABU_GPU_METAL && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
 /* Called only by the existing ESP writer, outside its transport lock. It
  * reads bounded software state, never polls hardware or waits for g.lock. */
 void nabuGpuProbeWriterSample()
@@ -234,6 +252,10 @@ class NabuMetalObservation final {
     uint64_t probeNext_=0;
     void probeSample(uint64_t current,uint32_t submitted,uint32_t completed)
     {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        (void)current;(void)submitted;(void)completed;
+        return;
+#else
         if(!probeEnabled_ || probeSamples_>=32 || current<since_)return;
         const uint64_t elapsed=current-since_;
         if(elapsed<probeNext_ || probeNext_==UINT64_MAX)return;
@@ -255,6 +277,7 @@ class NabuMetalObservation final {
         bytes=snprintf(line,sizeof(line),"NabuGPU: userprobe_report=%u opener=%.*s text=%s\n",
             sample,17,diag.opener[0],report);
         if(bytes>0 && unsigned(bytes)<sizeof(line))nabu_capture_append(line,unsigned(bytes));
+#endif
     }
 public:
     void start(bool enabled,uint64_t current)
@@ -1107,8 +1130,13 @@ IOReturn A640State::startCp()
     info_.macrotile_mode=0;                   /* 4 channels; 8-channel mode starts at UBWC 3.1. */
     info_.ubwc_version=resources_.ubwcMode;   /* ADT qcom,ubwc-mode 3 */
     info_.flags=NativeAdrenoDeviceClientIova; /* import capabilities come from the VM */
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    const NativeAdrenoIntegration callbacks={nabuMacosDisplayCall,nabuMacosDisplayMemory,
+        nullptr,nullptr};
+#else
     const NativeAdrenoIntegration callbacks={nabu_gpu_scanout_display_call,nabu_gpu_scanout_display_memory,
         nullptr,nabu_gpu_scanout_display_close};
+#endif
     native_adreno_set_integration(&callbacks);
     const IOReturn published=native_adreno_publish(gpuContext_.vm(),&submit_,&ring_,&clock_,
         &timer_,&info_,32,gpuContextReport_.output_bits);
@@ -1253,10 +1281,12 @@ IOReturn A640State::start()
     unsigned observe=0;
     PE_parse_boot_argn("nabu-gpu-observe",&observe,sizeof(observe));
     observation_.start(observe==1,now(nullptr));
+#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
     unsigned probe=0;
     PE_parse_boot_argn("nabu-gpu-userprobe",&probe,sizeof(probe));
     observation_.enableProbe(probe==1);
     if(probe==1)__atomic_store_n(&nabu_log_probe_poll,nabuGpuProbeWriterSample,__ATOMIC_RELEASE);
+#endif
 #endif
     native_adreno_a6xx_stats[0]=7;
     nabuGpuState(7,0,"ready");
@@ -1351,7 +1381,11 @@ void registrationWorker(void *,wait_result_t)
     }
     provider->release();
     /* Start the explicitly enabled hardware diagnostic after the system settles. */
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    unsigned delay=1;
+#else
     unsigned delay=20;
+#endif
     PE_parse_boot_argn("nabu-gpu-delay",&delay,sizeof(delay));
     if(delay>600) {
         delay=600;

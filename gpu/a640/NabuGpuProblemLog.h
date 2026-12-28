@@ -6,7 +6,9 @@
 #include <IOKit/IOLib.h>
 #include <sys/proc.h>
 
+#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
 extern "C" void nabu_capture_append(const char *,unsigned);
+#endif
 struct NabuGpuProblemEntry {
     int pid=0;
     unsigned length=0,records=0;
@@ -42,7 +44,11 @@ static inline void nabu_gpu_problem_log_marker(uint32_t value)
             const int bytes=snprintf(line,sizeof(line),"NabuGPU: plugin_problem pid=%d process=%.*s text=%s\n",
                 entry->pid,20,entry->name,entry->text);
             entry->active=false;++entry->records;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            if(bytes>0 && unsigned(bytes)<sizeof(line))IOLog("%s",line);
+#else
             if(bytes>0 && unsigned(bytes)<sizeof(line))nabu_capture_append(line,unsigned(bytes));
+#endif
         } else if(value>0x6d00 && value<0x6d80 && entry->active && entry->length<sizeof(entry->text)-1) {
             const unsigned ch=value&0xff;
             entry->text[entry->length++]=ch>=32 && ch<127?char(ch):'_';

@@ -16,7 +16,7 @@ extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_adreno_accelerator_static_init(void)
     __asm__("__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp");
 
-class AGXAccelerator : public IOAcceleratorES {
+class AGXAccelerator : public NATIVE_ACCELERATOR_BASE {
     OSDeclareDefaultStructors(AGXAccelerator)
 public:
     using IORegistryEntry::copyProperty;
@@ -27,13 +27,19 @@ public:
     OSObject *copyProperty(const OSString *key) const APPLE_KEXT_OVERRIDE;
     OSObject *copyProperty(const char *key) const APPLE_KEXT_OVERRIDE;
 };
-OSDefineMetaClassAndStructors(AGXAccelerator,IOAcceleratorES)
+OSDefineMetaClassAndStructors(AGXAccelerator,NATIVE_ACCELERATOR_BASE)
 
 IOReturn AGXAccelerator::newUserClient(task_t owningTask,void *securityID,UInt32 type,OSDictionary *properties,
     IOUserClient **handler)
 {
+#if XNU_TARGET_OS_OSX
+    unsigned limit=0;   /* gpu-metal-opens: 0 = unlimited on macOS */
+    PE_parse_boot_argn("gpu-metal-opens",&limit,sizeof(limit));
+    PE_parse_boot_argn("native-adreno-metal-opens",&limit,sizeof(limit));
+#else
     unsigned limit=40;
     PE_parse_boot_argn("native-adreno-metal-opens",&limit,sizeof(limit));
+#endif
     return native_adreno_new_user_client(this,owningTask,securityID,type,properties,handler,limit);
 }
 OSObject *AGXAccelerator::copyProperty(const OSSymbol *key) const
@@ -63,17 +69,25 @@ extern "C" IOReturn native_adreno_accelerator_publish(IOService *provider,uint32
     }
 
     if(!initialized) {
-        const kern_return_t load=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily");
+#if XNU_TARGET_OS_OSX
+        static const char *const kParentBundle="com.apple.iokit.IOGraphicsFamily";
+        static const char *const kParentClass="IOAccelerator";
+#else
+        static const char *const kParentBundle="com.apple.iokit.IOGPUFamily";
+        static const char *const kParentClass="IOAcceleratorES";
+#endif
+        const kern_return_t load=OSKextLoadKextWithIdentifier(kParentBundle);
         if(load!=KERN_SUCCESS) {
-            IOLog("NativeAdrenoA6xx: original IOGPUFamily load failed %08x\n",load);
+            IOLog("NativeAdrenoA6xx: original %s load failed %08x\n",kParentBundle,load);
             return kIOReturnNotReady;
         }
 
-        const OSSymbol *name=OSSymbol::withCString("IOAcceleratorES");
+        const OSSymbol *name=OSSymbol::withCString(kParentClass);
         const OSMetaClass *meta=name?OSMetaClass::getMetaClassWithName(name):nullptr;
-        const bool compatible=meta && meta->getClassSize()==sizeof(IOAcceleratorES);
+        const bool compatible=meta && meta->getClassSize()==sizeof(NATIVE_ACCELERATOR_BASE);
         OSSafeReleaseNULL(name);
         if(!compatible) {
+            IOLog("NativeAdrenoA6xx: %s metaclass incompatible meta=%p\n",kParentClass,meta);
             return kIOReturnUnsupported;
         }
 
@@ -95,9 +109,17 @@ extern "C" IOReturn native_adreno_accelerator_publish(IOService *provider,uint32
         return kIOReturnNoMemory;
     }
     service->setName("AGXAccelerator");
+#if XNU_TARGET_OS_OSX
+    static const char *const kGrantProcesses=
+        "WindowServer,loginwindow,Dock,Finder,SystemUIServer,ControlCenter,"
+        "NotificationCenter,iconservicesagent,MTLCompilerService,CoreServicesUIAgent,"
+        "Terminal,QuartzCore,backboardd";
+#else
+    static const char *const kGrantProcesses="backboardd,iconservicesagent";
+#endif
     if(!service->setProperty("MetalPluginName","NativeAdrenoMetal") ||
        !service->setProperty("MetalPluginClassName","NativeAdrenoMetalDevice") ||
-       !service->setProperty("NativeSandboxGrantProcess","backboardd,iconservicesagent") ||
+       !service->setProperty("NativeSandboxGrantProcess",kGrantProcesses) ||
        !service->setProperty("NativeSandboxGrantEntitlement","com.apple.security.ts.opengl-or-metal") ||
        !service->setProperty("NativeSandboxGrantConnectType",0x4147,32) ||
        !service->setProperty("ChipId",chipId,32)) {

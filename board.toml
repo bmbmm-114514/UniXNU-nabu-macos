@@ -177,6 +177,7 @@ archives = [
   "device:scripts/build-nabu-macos27-storage.py",
   "component:AppleKeyStoreState",
   "device:scripts/build-nabu-legacy-display-27.py --pagesize 4096",
+  "device:scripts/build-nabu-macos27-adreno.py",
 ]
 
 [os_overrides."macos-27.3-26C5035r".kernel.embedded_components]
@@ -230,6 +231,7 @@ kernel_args = [
   "offline-key-events=1", "aks=1", "aks-sls=3", "acm_fastsim=1", "fb-bgra=1",
   "apfs-boot-shim=1", "no-lc=1", "cs-lazy=1",
   "nabu-touch=1",
+  "nabu-gpu=1", "native-adreno-metal=1", "gpu-addon=1", "vc-text=1",
   "armcpu-self-ipi=1", "armcpu-edge=1", "timebase-hz=19200000",
 ]
 

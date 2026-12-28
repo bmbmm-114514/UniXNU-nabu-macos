@@ -135,6 +135,11 @@ struct NativeAdrenoAskerRecord native_adreno_metal_askers[12];
  * wallpaper, iconservicesagent for the icons, WidgetRenderer_Default for the widgets: int-196's screen pictures showed a black wallpaper and white widget
  * boxes, none of which had a native device), 170 MiB each (page aligned). int-198: iconservicesagent reached 128 MiB into its window and then lost its
  * Metal device; whether the window is the cause is what the [gpu windows] log row decides before these sizes change. */
+#if XNU_TARGET_OS_OSX
+static constexpr char kRenderServer[]="WindowServer";
+#else
+static constexpr char kRenderServer[]="backboardd";
+#endif
 enum : unsigned {NativeAdrenoMaxClients=4};
 static NativeAdrenoAbiResourceBudget resourceBudgets[NativeAdrenoMaxClients]{};
 static const struct {uint64_t start,bytes;} kClientWindows[NativeAdrenoMaxClients]={
@@ -742,7 +747,7 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,unsigned connection_limit)
     unsigned slot=NativeAdrenoMaxClients;
     if(kernel)slot=g.kernel_client?NativeAdrenoMaxClients:0;
     else {
-        if(!strncmp(name_,"backboardd",sizeof name_) && !g.slots[0])slot=0;
+        if(!strncmp(name_,kRenderServer,sizeof name_) && !g.slots[0])slot=0;
         for(unsigned i=1;slot==NativeAdrenoMaxClients && i<NativeAdrenoMaxClients;++i)if(!g.slots[i])slot=i;
     }
     const IOReturn opened=g.failed?kIOReturnNotReady:capped?kIOReturnBusy:
@@ -1777,7 +1782,7 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
     }
     /* Closed enumeration and device connections return their admission credit.
      * The fixed client slots also bound every process's live GPU resources. */
-    const unsigned cap=strncmp(opener,"backboardd",sizeof opener)?(limit && limit<8?limit:8):limit;
+    const unsigned cap=strncmp(opener,kRenderServer,sizeof opener)?(limit && limit<8?limit:8):limit;
     const IOReturn refusal=connection->mount(kernel,cap);
     if(refusal) {
         connection->release();
