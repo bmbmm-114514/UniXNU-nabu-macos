@@ -107,33 +107,90 @@ jobs:
           xcrun clang --version | head -n 1
           df -h "$GITHUB_WORKSPACE"
 
-      - name: Install build dependencies (Homebrew + Python venv + Rust)
+      - name: Install build dependencies (Prebuilt fast path on Intel / Bottles on ARM64)
         run: |
-          brew install ninja glslang bison llvm shaderc spirv-tools rustup
-
-          # Ensure bison >= 3.7, llvm-as / llvm-objcopy, and rustup are on PATH
-          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          set -euo pipefail
+          TOOLS_BIN="$RUNNER_TEMP/tools-bin"
+          mkdir -p "$TOOLS_BIN" "$UNIXNU_DIR/.cache"
+          echo "$TOOLS_BIN" >> "$GITHUB_PATH"
+          export PATH="$TOOLS_BIN:$PATH"
 
           # Create the exact venv expected by build-turnip-darwin.py (.cache/mesa-venv)
-          mkdir -p "$UNIXNU_DIR/.cache"
           python3 -m venv "$UNIXNU_DIR/.cache/mesa-venv"
           "$UNIXNU_DIR/.cache/mesa-venv/bin/pip" install --quiet --upgrade pip
-          "$UNIXNU_DIR/.cache/mesa-venv/bin/pip" install --quiet meson mako pyyaml packaging
+          "$UNIXNU_DIR/.cache/mesa-venv/bin/pip" install --quiet meson mako pyyaml packaging ninja
+          ln -sf "$UNIXNU_DIR/.cache/mesa-venv/bin/ninja" "$TOOLS_BIN/ninja"
+
+          if [ "$(uname -m)" = "arm64" ]; then
+            brew install ninja glslang bison llvm shaderc spirv-tools rustup
+            echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+            echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+            echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+            export PATH="$(brew --prefix bison)/bin:$(brew --prefix llvm)/bin:$(brew --prefix rustup)/bin:$PATH"
+          else
+            # macos-26-intel has no x86_64 Tahoe Homebrew bottles (brew would compile llvm/cmake/rust from source!).
+            # Use fast prebuilt binaries instead (~60s total).
+            if ! command -v rustup >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+            fi
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+            # Prebuilt Vulkan SDK (universal x86_64+arm64): provides glslangValidator, glslc, spirv-val
+            VULKAN_DMG="$RUNNER_TEMP/vulkan-sdk.dmg"
+            curl -fSL -o "$VULKAN_DMG" "https://sdk.lunarg.com/sdk/download/latest/mac/vulkan-sdk.dmg"
+            VULKAN_MNT="$RUNNER_TEMP/vulkan-mnt"
+            mkdir -p "$VULKAN_MNT"
+            hdiutil attach "$VULKAN_DMG" -mountpoint "$VULKAN_MNT" -nobrowse -readonly -quiet
+            # Find macOS/bin inside the mounted DMG or installer app bundle
+            VBIN="$(find "$VULKAN_MNT" -type f -name glslangValidator -print -quit | xargs -r dirname || true)"
+            if [ -z "$VBIN" ]; then
+              # Newer LunarG DMGs ship an installer .app; run headless install of core tools only
+              VAPP="$(find "$VULKAN_MNT" -maxdepth 2 -name '*.app' -print -quit)"
+              "$VAPP/Contents/MacOS/"* --root "$RUNNER_TEMP/vulkansdk" --accept-licenses --default-answer --confirm-command install com.lunarg.vulkan.core
+              VBIN="$RUNNER_TEMP/vulkansdk/macOS/bin"
+            fi
+            for b in glslangValidator glslc spirv-val; do
+              cp -f "$VBIN/$b" "$TOOLS_BIN/$b"
+              chmod +x "$TOOLS_BIN/$b"
+            done
+            hdiutil detach "$VULKAN_MNT" -quiet || true
+            rm -f "$VULKAN_DMG"
+
+            # GNU bison >= 3.7 (macOS ships 2.3; bison 3.8.2 is tiny and builds in ~20s if not preinstalled)
+            if ! bison --version 2>/dev/null | head -n 1 | grep -qE 'bison.* (3\.[7-9]|3\.[1-9][0-9]|[4-9]\.)'; then
+              curl -fSL -o "$RUNNER_TEMP/bison-3.8.2.tar.xz" "https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz"
+              tar -xf "$RUNNER_TEMP/bison-3.8.2.tar.xz" -C "$RUNNER_TEMP"
+              (cd "$RUNNER_TEMP/bison-3.8.2" && ./configure --prefix="$RUNNER_TEMP/bison-prefix" --disable-nls --quiet && make -j"$(sysctl -n hw.ncpu)" >/dev/null && make install >/dev/null)
+              echo "$RUNNER_TEMP/bison-prefix/bin" >> "$GITHUB_PATH"
+              export PATH="$RUNNER_TEMP/bison-prefix/bin:$PATH"
+            fi
+          fi
 
           # Install exact Rust toolchain required by build-adreno-metal-bridge.py (arm64e builds std from rust-src)
-          export PATH="$(brew --prefix rustup)/bin:$PATH"
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rust-src
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rust-src,llvm-tools
           rustup run "$RUST_TOOLCHAIN" rustc --version
 
+          # On Intel (or if brew llvm not installed), expose llvm-as & llvm-objcopy from rustup's llvm-tools (LLVM 22!)
+          if ! command -v llvm-as >/dev/null 2>&1 || ! command -v llvm-objcopy >/dev/null 2>&1; then
+            RUST_SYSROOT="$(rustup run "$RUST_TOOLCHAIN" rustc --print sysroot)"
+            RUST_HOST="$(rustup run "$RUST_TOOLCHAIN" rustc -vV | awk '/^host:/{print $2}')"
+            RUST_LLVM_BIN="$RUST_SYSROOT/lib/rustlib/$RUST_HOST/bin"
+            ls -la "$RUST_LLVM_BIN"
+            for t in llvm-as llvm-objcopy; do
+              if [ -x "$RUST_LLVM_BIN/$t" ]; then
+                ln -sf "$RUST_LLVM_BIN/$t" "$TOOLS_BIN/$t"
+              fi
+            done
+          fi
+
           # Sanity-check required host tools
-          for tool in ninja glslangValidator glslc spirv-val; do
+          for tool in ninja glslangValidator glslc spirv-val bison llvm-as llvm-objcopy; do
             command -v "$tool" >/dev/null || { echo "::error::Missing tool: $tool"; exit 1; }
           done
-          "$(brew --prefix bison)/bin/bison" --version | head -n 1
-          "$(brew --prefix llvm)/bin/llvm-as" --version | head -n 1
-          "$(brew --prefix llvm)/bin/llvm-objcopy" --version | head -n 1
+          bison --version | head -n 1
+          llvm-as --version | head -n 1
+          llvm-objcopy --version | head -n 1
 
       - name: Cache Cargo registry and git dependencies
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
