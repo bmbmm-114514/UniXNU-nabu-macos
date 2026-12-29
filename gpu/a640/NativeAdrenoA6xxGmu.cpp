@@ -674,7 +674,7 @@ IOReturn NativeAdrenoA6xxGmu::start(const NativeAdrenoA6xxGmuConfig &config)
     }
     if (config.buffers[4].bytes < HfiRequiredBytes || config.buffers[3].bytes > 0x100000 ||
         config.tables->performance[0] != 2 || config.tables->performance[1] != 2 ||
-        config.tables->performance[7] != 257000 || config.tables->performance[53] != 200000 ||
+        config.tables->performance[7] < 257000 || config.tables->performance[7] > 675000 || config.tables->performance[53] != 200000 ||
         config.tables->bandwidth[0] != 2 || (config.chipId >> 16) != 0x0604) {
         return kIOReturnBadArgument;
     }
