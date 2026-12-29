@@ -8,7 +8,7 @@
 /* CP_INDIRECT_BUFFER is opcode 0x3f with a 3-word payload: 64-bit GPU address
  * and IB_SIZE in dwords (bits 0..19), exactly as the pinned adreno_pm4.xml
  * domain states and Linux msm_gem_submit.c converts the userspace byte size. */
-enum : uint32_t {SubmitIndirectBuffer=0x3f,SubmitIbWords=3,SubmitMaxJobs=8,
+enum : uint32_t {SubmitIndirectBuffer=0x3f,SubmitIbWords=3,SubmitMaxJobs=16,
     SubmitMaxBuffers=16,SubmitMaxIbBytes=0xfffffu*4u};
 /* The board diagnostic ABI retains these zero-valued counters. */
 extern "C" {volatile uint32_t native_adreno_coherence[8];}

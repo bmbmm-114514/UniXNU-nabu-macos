@@ -94,7 +94,7 @@ class NativeAdrenoSubmit final {
         size_t overlap_count=0; // Imported ranges checked for conflicting active jobs occupy the first entries.
         uint16_t *mapping_resources=nullptr;
         size_t cache_line=0;
-    } jobs_[8];
+    } jobs_[16];
     NativeAdrenoSubmitResource *resource_storage_=nullptr;
     uint16_t *mapping_resource_storage_=nullptr;
     uint32_t *command_words_=nullptr;
