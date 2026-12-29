@@ -394,6 +394,9 @@ public:
     probe_src = DEVICE / 'package/NabuLegacyDisplayProbe27.cpp'
     compile_cpp(probe_src, OUT / 'NabuLegacyDisplayProbe27.o')
 
+    cpufreq_src = DEVICE / 'package/NabuCpuFreq.cpp'
+    compile_cpp(cpufreq_src, OUT / 'NabuCpuFreq.o')
+
     ks_probe_src = DEVICE / 'package/NabuKeyStoreProbe27.cpp'
     compile_cpp(ks_probe_src, OUT / 'NabuKeyStoreProbe27.o', ('-I', str(DEVICE / 'package'), '-I', str(ROOT / 'drivers/AppleKeyStoreState')))
 
@@ -636,7 +639,7 @@ extern "C" OSObject *native_legacy_surface_copy_value(OSObject *,const char *,ui
     archive.unlink(missing_ok=True)
     objects = [
         late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
-        OUT / 'NabuLegacyDisplayProbe27.o', OUT / 'LegacyDisplaySupport27.o',
+        OUT / 'NabuLegacyDisplayProbe27.o', OUT / 'NabuCpuFreq.o', OUT / 'LegacyDisplaySupport27.o',
         gop_late, OUT / 'NabuKeyStoreProbe27.o', keyevents_late,
         aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'NabuSoftwareAesProbe27.o',
         touch_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o',
@@ -651,7 +654,7 @@ extern "C" OSObject *native_legacy_surface_copy_value(OSObject *,const char *,ui
         ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
         ROOT / 'drivers/SoftwareAES/NativeAES.cpp',
         ROOT / 'drivers/SoftwareAES/OriginalAESABI.h',
-        probe_src, ks_probe_src, DEVICE / 'package/AksDiagExport.h',
+        probe_src, cpufreq_src, ks_probe_src, DEVICE / 'package/AksDiagExport.h',
         aes_probe_src, touch_src,
         ABI_PATH, AES_ABI_PATH, HID_ABI_PATH,
     ]

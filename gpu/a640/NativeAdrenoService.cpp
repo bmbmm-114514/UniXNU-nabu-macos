@@ -680,7 +680,8 @@ IOReturn A640State::checkGpuTranslations()
 IOReturn A640State::mapWindows()
 {
     if(native_adreno_a6xx_resources(&resources_) || resources_.chipId!=0x06040001 ||
-        resources_.gmemBytes!=0x100000 || resources_.frequencyHz!=257000000 ||
+        resources_.gmemBytes!=0x100000 || resources_.frequencyHz<257000000 ||
+        resources_.frequencyHz>675000000 ||
         !resources_.gmuFirmware || !resources_.sqeFirmware ||
         !resources_.zapMetadata || !resources_.zapShader ||
         resources_.gpuSidMask!=0x401 || resources_.gmuSidMask!=0x400 ||
@@ -1264,7 +1265,7 @@ IOReturn A640State::start()
     native_adreno_a6xx_stats[0]=5;
     nabuGpuState(5,0,"starting");
     if(native_adreno_checkpoint("gx"))return fail(kIOReturnNotReady);
-    IOLog("NativeAdrenoA6xx: requesting GX at 257 MHz\n");
+    IOLog("NativeAdrenoA6xx: requesting GX at %u MHz\n", resources_.frequencyHz / 1000000u);
     status=power_.enableGx();
     if(!status) {
         status=gmu_.keepAlive(true);

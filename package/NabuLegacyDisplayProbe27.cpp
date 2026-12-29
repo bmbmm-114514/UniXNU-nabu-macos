@@ -28,6 +28,7 @@ extern "C" void nabu_software_aes_probe(void);
 extern "C" void nabu_ethernet_probe(void);
 extern "C" void native_keystore_probe(void);
 extern "C" bool nabu_touch_publish(IOService *platform);
+extern "C" void nabu_cpufreq_start(void);
 
 static IOService *pendingLegacyDisplay;
 static IOService *activeGOPPresenter, *activeGOPNub;
@@ -555,6 +556,7 @@ void native_legacy_display_late_probe(void) {
     if (IOService *res = IOService::getResourceService()) {
         (void)nabu_touch_publish(res);
     }
+    nabu_cpufreq_start();
 
     IOService *display = pendingLegacyDisplay;
     if (!display) { native_legacy_display_checkpoint(); return; }
