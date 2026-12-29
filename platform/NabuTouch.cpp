@@ -980,7 +980,7 @@ void touchThread(void *, wait_result_t)
   uint8_t event[80];
   uint8_t last[80] = {};
   bool latchSeen = false;
-  unsigned wdtRun = 0, logBudget = 24, lastFingers = 0;
+  unsigned wdtRun = 0, logBudget = 4, lastFingers = 0;
   uint64_t nextStatus = deadlineUs(30000000);
   for (;;) {
     hid->probeEventDriver();
