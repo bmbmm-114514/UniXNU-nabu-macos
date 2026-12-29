@@ -227,7 +227,29 @@ index 7aae936..4464a44 100644
  }
  
  /**
-@@ -618,6 +816,7 @@ void
+@@ -285,5 +483,10 @@ _cnputs(char *c, int size, bool poll)
+ {
+ 	if (disableConsoleOutput) {
++		if (c != NULL) {
++			while (size-- > 0) {
++				nabu_ramoops_putc(*c++);
++			}
++		}
+ 		return;
+ 	}
+ 
+@@ -530,5 +733,10 @@ console_write(char *str, int size)
+ {
+ 	if (disableConsoleOutput) {
++		if (str != NULL) {
++			for (int j = 0; j < size; j++) {
++				nabu_ramoops_putc(str[j]);
++			}
++		}
+ 		return;
+ 	}
+ 
+@@ -618,6 +826,7 @@ void
  console_write_unbuffered(char c)
  {
  	if (disableConsoleOutput) {

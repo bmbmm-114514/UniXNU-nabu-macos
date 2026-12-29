@@ -1420,7 +1420,7 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
     if(type==NativeAdrenoHandoffOpenType) {
         connection->setHandoffOnly();
         *handler=connection;
-        if(__atomic_fetch_add(&gLogOpens,1,__ATOMIC_RELAXED)<32) {
+        if(__atomic_fetch_add(&gLogOpens,1,__ATOMIC_RELAXED)<64) {
             char who[20]={};
             proc_selfname(who,sizeof who);
             IOLog("NativeAdrenoMetal: open_ok process=%s type=%08x handoff=1 macf=%u res=%u\n",
@@ -1434,7 +1434,7 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
         connection->release();
         native_adreno_metal_diag.foreign_opens=native_adreno_metal_diag.foreign_opens+1;
         native_adreno_metal_diag.foreign_type=type;
-        if(__atomic_fetch_add(&gLogRefusals,1,__ATOMIC_RELAXED)<32) {
+        if(__atomic_fetch_add(&gLogRefusals,1,__ATOMIC_RELAXED)<64) {
             char who[20]={};
             proc_selfname(who,sizeof who);
             IOLog("NativeAdrenoMetal: open_refused process=%s type=%08x status=%08x foreign=1 macf=%u res=%u\n",
@@ -1501,14 +1501,14 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
             record->last_refusal=uint32_t(refusal);
         }
         IOLockUnlock(g.lock);
-        if(__atomic_fetch_add(&gLogRefusals,1,__ATOMIC_RELAXED)<32) {
+        if(__atomic_fetch_add(&gLogRefusals,1,__ATOMIC_RELAXED)<64) {
             IOLog("NativeAdrenoMetal: open_refused process=%s type=%08x status=%08x macf=%u res=%u\n",
                 opener,uint32_t(type),uint32_t(refusal),macf,resolver);
         }
         return refusal;
     }
     native_adreno_metal_diag.opens=native_adreno_metal_diag.opens+1;
-    if(__atomic_fetch_add(&gLogOpens,1,__ATOMIC_RELAXED)<32) {
+    if(__atomic_fetch_add(&gLogOpens,1,__ATOMIC_RELAXED)<64) {
         IOLog("NativeAdrenoMetal: open_ok process=%s type=%08x slot=%u macf=%u res=%u granted=%u\n",
             opener,uint32_t(type),connection->slot(),macf,resolver,unsigned(granted));
     }

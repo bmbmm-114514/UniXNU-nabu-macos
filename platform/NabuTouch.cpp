@@ -453,7 +453,47 @@ struct Frame {
 
 }  // namespace
 
-// --------------------------------------------------------- HID digitizer
+// --------------------------------------------------------- HID descriptor
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// Standard Absolute Mouse/Pointer HID descriptor for macOS 27.3:
+// 5-byte Input Report (no Report ID):
+//   byte 0: bit 0 = Button 1 (Left Click), bits 1..7 = constant padding
+//   byte 1..2: Absolute X (uint16_t LE, 0..1600)
+//   byte 3..4: Absolute Y (uint16_t LE, 0..2560)
+static const unsigned char kTouchDescriptor[] = {
+  0x05,0x01,             // Usage Page (Generic Desktop)
+  0x09,0x02,             // Usage (Mouse)
+  0xa1,0x01,             // Collection (Application)
+  0x09,0x01,             //   Usage (Pointer)
+  0xa1,0x00,             //   Collection (Physical)
+  0x05,0x09,             //     Usage Page (Button)
+  0x19,0x01,             //     Usage Minimum (Button 1)
+  0x29,0x01,             //     Usage Maximum (Button 1)
+  0x15,0x00,             //     Logical Minimum (0)
+  0x25,0x01,             //     Logical Maximum (1)
+  0x95,0x01,             //     Report Count (1)
+  0x75,0x01,             //     Report Size (1)
+  0x81,0x02,             //     Input (Data, Variable, Absolute)
+  0x95,0x01,             //     Report Count (1)
+  0x75,0x07,             //     Report Size (7)
+  0x81,0x03,             //     Input (Constant, Variable, Absolute)
+  0x05,0x01,             //     Usage Page (Generic Desktop)
+  0x09,0x30,             //     Usage (X)
+  0x15,0x00,             //     Logical Minimum (0)
+  0x26,0x40,0x06,        //     Logical Maximum (1600)
+  0x75,0x10,             //     Report Size (16)
+  0x95,0x01,             //     Report Count (1)
+  0x81,0x02,             //     Input (Data, Variable, Absolute)
+  0x09,0x31,             //     Usage (Y)
+  0x15,0x00,             //     Logical Minimum (0)
+  0x26,0x00,0x0a,        //     Logical Maximum (2560)
+  0x75,0x10,             //     Report Size (16)
+  0x95,0x01,             //     Report Count (1)
+  0x81,0x02,             //     Input (Data, Variable, Absolute)
+  0xc0,                  //   End Collection (Physical)
+  0xc0                   // End Collection (Application)
+};
+#else
 // Report 1: ten fingers (Tip Switch, Touch Valid, Contact Identifier, X, Y), then Contact Count.
 #define FINGER_DESC \
   0x09,0x22,0xa1,0x02, 0x09,0x42,0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x01,0x81,0x02, 0x09,0x47,0x81,0x02, \
@@ -465,14 +505,18 @@ static const unsigned char kTouchDescriptor[] = {
   FINGER_DESC FINGER_DESC FINGER_DESC FINGER_DESC FINGER_DESC
   0x09,0x54,0x75,0x08,0x95,0x01,0x15,0x00,0x26,0xff,0x00,0x81,0x02,0xc0
 };
+#endif
 
 class NabuTouchHid : public IOHIDDevice {
   OSDeclareDefaultStructors(NabuTouchHid)
   IOWorkLoop *inputLoop = nullptr;
   bool eventDriverFound = false;
-  bool firstReportLogged = false;
+  unsigned reportLogCount = 0;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
   char containerUuid[37] = {};
+  uint64_t readyDeadline = 0;
+  bool pointerDown = false;
+  uint16_t lastPtrX = 800, lastPtrY = 1280;
 #endif
 #if !defined(XNU_TARGET_OS_OSX) && !__has_feature(ptrauth_calls)
   bool edgeEnabled = true;
@@ -599,8 +643,56 @@ class NabuTouchHid : public IOHIDDevice {
     return kIOReturnSuccess;
   }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+  void sendPointerReport(uint8_t buttons, uint16_t x, uint16_t y)
+  {
+    unsigned char report[5] = {
+      buttons,
+      static_cast<unsigned char>(x & 0xff),
+      static_cast<unsigned char>((x >> 8) & 0xff),
+      static_cast<unsigned char>(y & 0xff),
+      static_cast<unsigned char>((y >> 8) & 0xff),
+    };
+    IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::withBytes(report, sizeof(report), kIODirectionNone);
+#ifdef NABU_TOUCH_SOURCE_API
+    IOReturn result = buffer ? handleReport(buffer, kIOHIDReportTypeInput, 0) : kIOReturnNoMemory;
+#else
+    IOReturn result = buffer ? handleReport(buffer, 0, 0) : kIOReturnNoMemory;
+#endif
+    OSSafeReleaseNULL(buffer);
+    nabu_touch_stats[4] = nabu_touch_stats[4] + 1;
+    nabu_touch_stats[5] = static_cast<uint32_t>(result);
+    if (reportLogCount < 16) {
+      reportLogCount++;
+      TLOG("HID pointer report #%u btn=%u x=%u y=%u result=%#x drv=%d",
+           reportLogCount, buttons, x, y, static_cast<unsigned>(result), eventDriverFound ? 1 : 0);
+    }
+  }
+#endif
+
   void send(const Frame &frame)
   {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // Check eventDriver attachment (logs once), but never block reports forever:
+    // once either eventDriver is attached or 15s elapsed since start(), always dispatch.
+    if (!hasEventDriver() && mach_absolute_time() < readyDeadline) { return; }
+    if (frame.count > 0) {
+      const uint16_t x = static_cast<uint16_t>(frame.xs[0]);
+      const uint16_t y = static_cast<uint16_t>(frame.ys[0]);
+      const bool wasDown = pointerDown;
+      lastPtrX = x;
+      lastPtrY = y;
+      pointerDown = true;
+      if (!wasDown) {
+        // Position cursor at (x, y) before asserting Left Button so hover/Dock targets see it first.
+        sendPointerReport(0x00, x, y);
+      }
+      sendPointerReport(0x01, x, y);
+    } else if (pointerDown) {
+      pointerDown = false;
+      sendPointerReport(0x00, lastPtrX, lastPtrY);
+    }
+#else
     if (!hasEventDriver()) { return; }
     unsigned char report[1 + kFingers * 6 + 1] = {1};
     unsigned slot = 0;
@@ -641,10 +733,11 @@ class NabuTouchHid : public IOHIDDevice {
     OSSafeReleaseNULL(buffer);
     nabu_touch_stats[4] = nabu_touch_stats[4] + 1;
     nabu_touch_stats[5] = static_cast<uint32_t>(result);
-    if (!firstReportLogged) {
-      firstReportLogged = true;
+    if (reportLogCount == 0) {
+      reportLogCount = 1;
       TLOG("first HID report slot=%u result=%#x", slot, static_cast<unsigned>(result));
     }
+#endif
   }
 
   static IOReturn probeDriverAction(OSObject *owner, void *, void *, void *, void *)
@@ -689,9 +782,19 @@ public:
     uint32_t value = 1;
     if (PE_parse_boot_argn("nabu-touch-edge", &value, sizeof(value))) { edgeEnabled = value != 0; }
 #endif
-    // Matching and routing contract for both iPadOS backboardd and macOS 27.3 WindowServer:
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // macOS 27.3 desktop pointer: Generic Desktop / Mouse (0x01/0x02) with Absolute X/Y.
+    setProperty("HIDDefaultBehavior", true);
+    setProperty("PrimaryUsagePage", static_cast<unsigned long long>(0x01), 32);
+    setProperty("PrimaryUsage", static_cast<unsigned long long>(0x02), 32);
+    setProperty("Built-In", true);
+    setProperty("DisplayIntegrated", true);
+    publishContainerID();
+    readyDeadline = deadlineUs(15000000);
+#else
+    // Matching and routing contract for iPadOS backboardd:
     // generic personality, built-in main-display digitizer (0x0D/0x04), one collection per report,
-    // no edge band removed, plus kUSBContainerID + displayUUID on macOS.
+    // no edge band removed.
     setProperty("HIDDefaultBehavior", true);
     setProperty("PrimaryUsagePage", static_cast<unsigned long long>(0x0d), 32);
     setProperty("PrimaryUsage", static_cast<unsigned long long>(0x04), 32);
@@ -699,8 +802,6 @@ public:
     setProperty("DisplayIntegrated", true);
     setProperty("DigitizerCollectionDispatch", true);
     setProperty("AbsoluteAxisBoundsRemovalPercentage", 0ull, 32);
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    publishContainerID();
 #endif
     return IOHIDDevice::start(provider);
   }
@@ -802,7 +903,11 @@ int scale(int value, int maximum, bool invert)
   if (value < 0) { value = 0; }
   if (value > maximum) { value = maximum; }
   if (invert) { value = maximum - value; }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+  return value;
+#else
   return static_cast<int>(static_cast<long long>(value) * 32767 / maximum);
+#endif
 }
 
 // Decode one 80-byte event page; false means skip this read.
