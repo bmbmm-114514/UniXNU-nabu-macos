@@ -435,22 +435,7 @@ def patch_sm8150_ufs(src_dir):
     # Replace SM8550 stream ID 0x60 with SM8150 stream ID 0x300
     cpp = replace_exact(cpp, 'smmuBypassStream (0x60,', 'smmuBypassStream (0x300,', 'NativeUfs.cpp stream ID', count=2)
     cpp = replace_exact(cpp, '(smr ^ 0x60U)', '(smr ^ 0x300U)', 'NativeUfs.cpp inspectSmmu stream ID', count=1)
-    # Keep write windows closed (strictly read-only on nabu during Phase 2A)
-    cpp = replace_exact(
-        cpp,
-        'static unsigned storeMode (void)\n'
-        '{\n'
-        '  static int cached = -1;\n'
-        '  if (cached < 0) {\n'
-        '    uint32_t value = 0;\n'
-        '    if (!PE_parse_boot_argn ("data-persist", &value, sizeof (value)) || value > 2) value = 0;\n'
-        '    cached = static_cast<int> (value);\n'
-        '  }\n'
-        '  return static_cast<unsigned> (cached);\n'
-        '}',
-        'static unsigned storeMode (void) { return 0; }',
-        'NativeUfs.cpp storeMode read-only',
-    )
+    # Allow data-persist (0/1/2) on Part 32 ("macos"); keep logMode() closed.
     cpp = replace_exact(
         cpp,
         'static unsigned logMode (void)\n'
