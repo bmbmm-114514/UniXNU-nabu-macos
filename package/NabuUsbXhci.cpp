@@ -1084,8 +1084,9 @@ void worker(void *, wait_result_t) {
 
         if (nub->attach(platform)) {
             const bool pmRootJoined = attachNubPower(nub);
-            IOLog("NabuUsb: stage5 nub PM pmRoot=%u nubPs=%u\n",
-                  pmRootJoined ? 1u : 0u, static_cast<unsigned int>(nub->getPowerState()));
+            IOLog("NabuUsb: stage5 nub PM pmRoot=%u pmTree=%u nubPs=%u\n",
+                  pmRootJoined ? 1u : 0u, platformPowerTree() ? 1u : 0u,
+                  static_cast<unsigned int>(nub->getPowerState()));
             nub->registerService();
             NabuUsbNub::setActive(nub);
             __atomic_store_n(&gHostRoleActive, true, __ATOMIC_RELEASE);

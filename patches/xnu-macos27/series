@@ -5,3 +5,4 @@ nabu-ramoops-console.patch
 nabu-source-storage-runtime.patch
 nabu-4k-user-t0sz-47bit.patch
 nabu-darwin26-userspace-4k.patch
+nabu-arm64e-iokit-vtable-cmp.patch
