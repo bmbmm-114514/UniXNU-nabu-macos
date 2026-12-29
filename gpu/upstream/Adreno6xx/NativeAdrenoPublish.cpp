@@ -214,7 +214,7 @@ uint32_t boProfileDumpBusy=0;
 
 /* Bounded ramoops/serial telemetry counters for ABI v2 bring-up. */
 uint32_t gLogOpens=0,gLogRefusals=0,gLogMarks=0,gLogStreams=0;
-uint32_t gLogQueries=0,gLogDevInfos=0,gLogTimestamps=0,gLogSubmits=0,gLogErrors=0;
+uint32_t gLogQueries=0,gLogDevInfos=0,gLogTimestamps=0,gLogSubmits=0,gLogImports=0,gLogErrors=0;
 
 /* Debounced 0x7fff / 0x7ffe streamed text buffer for IOLog visibility (256 B so full refusal/contract lines never truncate). */
 IOLock *gStreamLock=nullptr;
@@ -1100,7 +1100,14 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
             IOLog("NativeAdrenoMetal: err process=%s m=%u status=%08x addr=%llx bytes=%llu\n",
                 name_,method,uint32_t(status),(unsigned long long)request.address,(unsigned long long)request.bytes);
         }
-        if(!status)memcpy(output,&reply,sizeof(reply));
+        if(!status) {
+            if(__atomic_fetch_add(&gLogImports,1,__ATOMIC_RELAXED)<8) {
+                IOLog("NativeAdrenoMetal: import process=%s m=%u status=0 addr=%llx bytes=%llu handle=%llu\n",
+                    name_,method,(unsigned long long)request.address,(unsigned long long)request.bytes,
+                    (unsigned long long)reply.handle);
+            }
+            memcpy(output,&reply,sizeof(reply));
+        }
         return status;
     }
     return runCore(this,method,input,input_size,output,output_size);
