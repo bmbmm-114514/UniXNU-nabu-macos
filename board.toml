@@ -225,7 +225,7 @@ text_fixups = [
 ]
 kernel_args = [
   "-v", "serial=3", "debug=0x14e", "cpus=8", "smp=1",
-  "kt_fixed_zones=120", "-no_slto_panic",
+  "kt_fixed_zones=120", "-no_slto_panic", "interrupt-masked-debug-mode=0",
   "use_contiguous_hint=0",
   "native-source-storage=1", "native-ufs-root=1",
   "data-persist=2", "no-blank=1",
