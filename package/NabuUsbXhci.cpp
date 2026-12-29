@@ -15,6 +15,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/pwr_mgt/IOPM.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/OSKextLib.h>
@@ -140,6 +141,7 @@ uint32_t gSmmuBank = 0;
 uint32_t gSmmuPages = 0;
 IOBufferMemoryDescriptor *gSmmuL1Table = nullptr;
 volatile bool gHostRoleActive = false;
+volatile bool gHostPowerForced = false;
 volatile uint64_t gXhciLastDbAbs = 0;
 volatile uint32_t gUsbIrqCount = 0;
 volatile uint32_t gSecPolls = 0;
@@ -709,9 +711,18 @@ class NabuUsbXhci : public AppleUSBXHCI {
     uint64_t idleWindowAbs = 0;
     volatile uint32_t secAttached = 0;
 
+    bool isControllerActive() {
+        if (getPowerState() == 3) return true;
+        if (!__atomic_load_n(&gHostPowerForced, __ATOMIC_ACQUIRE) || !gXhciRegs.va) return false;
+        const uint32_t capLen = gXhciRegs.va[0] & 0xffu;
+        if (capLen < 0x20u || capLen > 0x100u || (capLen & 3u)) return false;
+        const volatile uint32_t *op = gXhciRegs.va + capLen / 4;
+        return ((op[0] & 1u) != 0u) && ((op[1] & 1u) == 0u);
+    }
+
     static bool secondaryIsoFilter(OSObject *owner, IOFilterInterruptEventSource *) {
         auto *host = static_cast<NabuUsbXhci *>(owner);
-        if (!host || host->isInactive() || !gHostRoleActive || !gXhciRegs.va || host->getPowerState() != 3) {
+        if (!host || host->isInactive() || !gHostRoleActive || !gXhciRegs.va || !host->isControllerActive()) {
             return false;
         }
         return false;
@@ -719,7 +730,7 @@ class NabuUsbXhci : public AppleUSBXHCI {
 
     static void secondaryIsoAction(OSObject *owner, IOInterruptEventSource *source, int count) {
         auto *host = static_cast<NabuUsbXhci *>(owner);
-        if (!host || host->isInactive() || !gHostRoleActive || !gXhciRegs.va || host->getPowerState() != 3) {
+        if (!host || host->isInactive() || !gHostRoleActive || !gXhciRegs.va || !host->isControllerActive()) {
             return;
         }
         host->AppleUSBXHCI::isochronousInterrupt(source, count);
@@ -729,7 +740,7 @@ class NabuUsbXhci : public AppleUSBXHCI {
         auto *host = static_cast<NabuUsbXhci *>(owner);
         if (!host || host->isInactive() || !__atomic_load_n(&host->secAttached, __ATOMIC_ACQUIRE)) return;
         bool progress = false;
-        if (gXhciRegs.va && gHostRoleActive && host->getPowerState() == 3) {
+        if (gXhciRegs.va && gHostRoleActive && host->isControllerActive()) {
             progress = host->serviceSecondaryInterrupts();
         }
         if (!host->isInactive() && __atomic_load_n(&host->secAttached, __ATOMIC_ACQUIRE) && timer) {
@@ -909,20 +920,28 @@ namespace {
 
 constexpr const char *kNabuPmForcedKey = "nabu-usb-pm-forced";
 
-static void attachNubPower(NabuUsbNub *nub) {
+static bool attachNubPower(NabuUsbNub *nub) {
     static IOPMPowerState kStates[2] = {
         {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-        {1, kIOPMDeviceUsable, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {1, kIOPMDeviceUsable | kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0, 0},
     };
-    IOService *platform = IOService::getPlatform();
-    if (!nub || !platform) return;
+    if (!nub) return false;
+    IOPMrootDomain *root = nullptr;
+    for (unsigned tries = 0; tries < 40 && !root; ++tries) {
+        root = IOService::getPMRootDomain();
+        if (!root) IOSleep(100);
+    }
+    IOService *pmParent = root ? static_cast<IOService *>(root) : IOService::getPlatform();
+    if (!pmParent) return false;
     nub->PMinit();
-    platform->joinPMtree(nub);
+    pmParent->joinPMtree(nub);
     if (nub->registerPowerDriver(nub, kStates, 2) == kIOReturnSuccess) {
         nub->makeUsable();
         nub->changePowerStateTo(1);
         nub->changePowerStateToPriv(1);
+        for (unsigned w = 0; w < 20 && nub->getPowerState() < 1; ++w) IOSleep(10);
     }
+    return root != nullptr;
 }
 
 static void walkHostTreePower(IOService *parent, unsigned depth) {
@@ -1064,7 +1083,9 @@ void worker(void *, wait_result_t) {
         nub->setProperty("kUSBWakeExtraCurrentLimit", 1000ULL, 32);
 
         if (nub->attach(platform)) {
-            attachNubPower(nub);
+            const bool pmRootJoined = attachNubPower(nub);
+            IOLog("NabuUsb: stage5 nub PM pmRoot=%u nubPs=%u\n",
+                  pmRootJoined ? 1u : 0u, static_cast<unsigned int>(nub->getPowerState()));
             nub->registerService();
             NabuUsbNub::setActive(nub);
             __atomic_store_n(&gHostRoleActive, true, __ATOMIC_RELEASE);
@@ -1081,11 +1102,12 @@ void worker(void *, wait_result_t) {
                     host->makeUsable();
                     (void)host->changePowerStateTo(3);
                     (void)host->changePowerStateToPriv(3);
-                    for (unsigned w = 0; w < 15 && host->getPowerState() < 3; ++w) IOSleep(10);
+                    for (unsigned w = 0; w < 50 && host->getPowerState() < 3; ++w) IOSleep(10);
                     if (host->getPowerState() < 3) {
                         (void)host->powerStateWillChangeTo(kIOPMPowerOn, 3, host);
                         (void)host->setPowerState(3, host);
                         (void)host->powerStateDidChangeTo(kIOPMPowerOn, 3, host);
+                        __atomic_store_n(&gHostPowerForced, true, __ATOMIC_RELEASE);
                     }
                     IOSleep(100);
                     if (!platformPowerTree()) walkHostTreePower(host, 0);
