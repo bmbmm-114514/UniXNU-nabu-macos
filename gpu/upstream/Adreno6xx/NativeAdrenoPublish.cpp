@@ -141,9 +141,25 @@ static constexpr char kRenderServer[]="WindowServer";
 #else
 static constexpr char kRenderServer[]="backboardd";
 #endif
-enum : unsigned {NativeAdrenoMaxClients=4};
+enum : unsigned {NativeAdrenoMaxClients=16};
 static const struct {uint64_t start,bytes;} kClientWindows[NativeAdrenoMaxClients]={
-    {0x20000000ull,0x40000000ull},{0x60000000ull,0x0AAA9000ull},{0x6AAA9000ull,0x0AAA9000ull},{0x75552000ull,0x0AAA9000ull}};
+    {0x20000000ull,0x40000000ull}, /* slot  0: WindowServer / render server (1024 MiB) */
+    {0x60000000ull,0x0AAAA000ull}, /* slot  1: 170.66 MiB */
+    {0x6AAAA000ull,0x0AAAA000ull}, /* slot  2: 170.66 MiB */
+    {0x75554000ull,0x0AAAA000ull}, /* slot  3: 170.66 MiB */
+    {0x7FFFE000ull,0x0AAAA000ull}, /* slot  4: 170.66 MiB */
+    {0x8AAA8000ull,0x0AAAA000ull}, /* slot  5: 170.66 MiB */
+    {0x95552000ull,0x0AAAA000ull}, /* slot  6: 170.66 MiB */
+    {0x9FFFC000ull,0x0AAAA000ull}, /* slot  7: 170.66 MiB */
+    {0xAAAA6000ull,0x0AAAA000ull}, /* slot  8: 170.66 MiB */
+    {0xB5550000ull,0x0AAAA000ull}, /* slot  9: 170.66 MiB */
+    {0xBFFFA000ull,0x0AAAA000ull}, /* slot 10: 170.66 MiB */
+    {0xCAAA4000ull,0x0AAAA000ull}, /* slot 11: 170.66 MiB */
+    {0xD554E000ull,0x0AAAA000ull}, /* slot 12: 170.66 MiB */
+    {0xDFFF8000ull,0x0AAAA000ull}, /* slot 13: 170.66 MiB */
+    {0xEAAA2000ull,0x0AAAA000ull}, /* slot 14: 170.66 MiB */
+    {0xF554C000ull,0x0AAAA000ull}, /* slot 15: 170.66 MiB (ends 0xFFFF6000 <= 0x100000000) */
+};
 
 namespace {
 void shiftName(char names[3][17]) {

@@ -1129,8 +1129,8 @@ IOReturn A640State::startCp()
     info_.gmem_bytes=resources_.gmemBytes;    /* ADT 0x100000 */
     info_.gmem_base=0x100000;                 /* A640 HwInit 0xE0B/0xE0D route 1..2 MiB */
     info_.uche_trap_base=0x1fffffffff000;     /* A640 HwInit 0xE09/0xE0A */
-    info_.va_start=0x20000000;                /* client VA contract, not A640-verified */
-    info_.va_size=0x60000000;
+    info_.va_start=0x20000000;                /* 3.5 GiB client VA aperture inside 4 GiB 32-bit SMMU space */
+    info_.va_size=0xE0000000;
     info_.highest_bank_bit=resources_.highestBankBit;
     info_.ubwc_swizzle=6;                     /* UBWC 3.0 keeps bank swizzle levels 2 and 3. */
     info_.macrotile_mode=0;                   /* 4 channels; 8-channel mode starts at UBWC 3.1. */

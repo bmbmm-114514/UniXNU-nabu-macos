@@ -515,6 +515,32 @@ class NabuTouchHid : public IOHIDDevice {
   }
 #endif
 
+  static bool contains(const char *hay, const char *needle)
+  {
+    if (!hay || !needle) { return false; }
+    for (const char *h = hay; *h; ++h) {
+      const char *a = h, *b = needle;
+      while (*a && *b && *a == *b) { ++a; ++b; }
+      if (!*b) { return true; }
+    }
+    return false;
+  }
+
+  static bool isEventDriver(IORegistryEntry *entry)
+  {
+    if (entry->metaCast("IOHIDEventDriver") || entry->metaCast("IOHIDEventService") ||
+        entry->metaCast("IOUserHIDEventService") || entry->metaCast("IOUserHIDEventDriver")) {
+      return true;
+    }
+    const char *name = entry->getName();
+    if (contains(name, "HIDEventDriver") || contains(name, "HIDEventService")) {
+      return true;
+    }
+    const OSMetaClass *mc = entry->getMetaClass();
+    const char *cls = mc ? mc->getClassName() : nullptr;
+    return contains(cls, "HIDEventDriver") || contains(cls, "HIDEventService");
+  }
+
   static IORegistryEntry *eventDriver(IORegistryEntry *parent, unsigned depth)
   {
     if (!depth) { return nullptr; }
@@ -524,7 +550,7 @@ class NabuTouchHid : public IOHIDDevice {
     while (OSObject *child = it->getNextObject()) {
       IORegistryEntry *entry = OSDynamicCast(IORegistryEntry, child);
       if (!entry) { continue; }
-      found = entry->metaCast("IOHIDEventDriver") ? entry : eventDriver(entry, depth - 1);
+      found = isEventDriver(entry) ? entry : eventDriver(entry, depth - 1);
       if (found) { break; }
     }
     it->release();
@@ -537,7 +563,11 @@ class NabuTouchHid : public IOHIDDevice {
       IORegistryEntry *driver = eventDriver(this, 4);
       eventDriverFound = driver != nullptr;
       if (driver) {
-        TLOG("IOHIDEventDriver attached registry-id=%llu", (unsigned long long)driver->getRegistryEntryID());
+        const OSMetaClass *mc = driver->getMetaClass();
+        TLOG("HID event driver attached name=%s class=%s registry-id=%llu",
+             driver->getName() ? driver->getName() : "?",
+             (mc && mc->getClassName()) ? mc->getClassName() : "?",
+             (unsigned long long)driver->getRegistryEntryID());
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         driver->setProperty("Built-In", true);
         driver->setProperty("DisplayIntegrated", true);
@@ -617,7 +647,20 @@ class NabuTouchHid : public IOHIDDevice {
     }
   }
 
+  static IOReturn probeDriverAction(OSObject *owner, void *, void *, void *, void *)
+  {
+    NabuTouchHid *self = OSDynamicCast(NabuTouchHid, owner);
+    if (self) { (void)self->hasEventDriver(); }
+    return kIOReturnSuccess;
+  }
+
 public:
+  void probeEventDriver()
+  {
+    if (!eventDriverFound && inputLoop) {
+      inputLoop->runAction(&NabuTouchHid::probeDriverAction, this);
+    }
+  }
   void deliver(const Frame &frame)
   {
     if (inputLoop) { inputLoop->runAction(&NabuTouchHid::sendAction, this, const_cast<Frame *>(&frame)); }
@@ -835,6 +878,7 @@ void touchThread(void *, wait_result_t)
   unsigned wdtRun = 0, logBudget = 24, lastFingers = 0;
   uint64_t nextStatus = deadlineUs(30000000);
   for (;;) {
+    hid->probeEventDriver();
     bool latched = irq.base && (irq.r(0xc) & 1);
     if (latched) {
       irq.w(0xc, 0);
