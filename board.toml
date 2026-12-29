@@ -228,7 +228,7 @@ kernel_args = [
   "kt_fixed_zones=120", "-no_slto_panic",
   "use_contiguous_hint=0",
   "native-source-storage=1", "native-ufs-root=1",
-  "data-persist=2", "data-reset=1", "no-blank=1",
+  "data-persist=2", "no-blank=1",
   "offline-mobile-graphics-load=1",
   "offline-legacy-register=1", "offline-legacy-gop=1",
   "offline-legacy-unit-scale=2", "offline-legacy-pm=1",

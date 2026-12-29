@@ -470,11 +470,50 @@ class NabuTouchHid : public IOHIDDevice {
   OSDeclareDefaultStructors(NabuTouchHid)
   IOWorkLoop *inputLoop = nullptr;
   bool eventDriverFound = false;
+  bool firstReportLogged = false;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+  char containerUuid[37] = {};
+#endif
 #if !defined(XNU_TARGET_OS_OSX) && !__has_feature(ptrauth_calls)
   bool edgeEnabled = true;
 #endif
   int prevIds[kFingers] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
   int prevX[kFingers] = {}, prevY[kFingers] = {};
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+  // Built-in display container UUID, matching NativeLegacyDisplay::containerID():
+  // FNV-1a of /chosen/unique-chip-id + "builtin-display-container" (RFC 4122 v5).
+  // WindowServer (WSHIDDisplayEventListener::handle_digitizer_added) pairs a touch
+  // screen to the display whose IOMFBUUID matches the digitizer's displayUUID /
+  // kUSBContainerID; without displayUUID, WindowServer ignores all touch events.
+  void publishContainerID()
+  {
+    uint64_t seed = 0;
+    if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+      OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
+      if (id && id->getLength() >= sizeof(seed)) { memcpy(&seed, id->getBytesNoCopy(), sizeof(seed)); }
+      chosen->release();
+    }
+    static const char label[] = "builtin-display-container";
+    uint8_t u[16];
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (unsigned i = 0; i < 8; ++i) { h = (h ^ ((seed >> (8 * i)) & 0xff)) * 0x100000001b3ull; }
+    for (unsigned half = 0; half < 2; ++half) {
+      for (const char *c = label; *c; ++c) { h = (h ^ static_cast<uint8_t>(*c)) * 0x100000001b3ull; }
+      h = (h ^ half) * 0x100000001b3ull;
+      for (unsigned i = 0; i < 8; ++i) { u[half * 8 + i] = static_cast<uint8_t>(h >> (8 * i)); }
+    }
+    u[6] = static_cast<uint8_t>((u[6] & 0x0f) | 0x50);
+    u[8] = static_cast<uint8_t>((u[8] & 0x3f) | 0x80);
+    snprintf(containerUuid, sizeof(containerUuid),
+             "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+             u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+             u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+    setProperty("kUSBContainerID", containerUuid);
+    setProperty("displayUUID", containerUuid);
+    TLOG("macOS displayUUID=%s", containerUuid);
+  }
+#endif
 
   static IORegistryEntry *eventDriver(IORegistryEntry *parent, unsigned depth)
   {
@@ -499,6 +538,22 @@ class NabuTouchHid : public IOHIDDevice {
       eventDriverFound = driver != nullptr;
       if (driver) {
         TLOG("IOHIDEventDriver attached registry-id=%llu", (unsigned long long)driver->getRegistryEntryID());
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        driver->setProperty("Built-In", true);
+        driver->setProperty("DisplayIntegrated", true);
+        if (containerUuid[0]) {
+          driver->setProperty("kUSBContainerID", containerUuid);
+          driver->setProperty("displayUUID", containerUuid);
+        }
+        if (IORegistryEntry *iface = driver->getParentEntry(gIOServicePlane)) {
+          iface->setProperty("Built-In", true);
+          iface->setProperty("DisplayIntegrated", true);
+          if (containerUuid[0]) {
+            iface->setProperty("kUSBContainerID", containerUuid);
+            iface->setProperty("displayUUID", containerUuid);
+          }
+        }
+#endif
 #if !defined(XNU_TARGET_OS_OSX) && !__has_feature(ptrauth_calls)
         if (edgeEnabled) { edge::install(driver); }
 #endif
@@ -556,6 +611,10 @@ class NabuTouchHid : public IOHIDDevice {
     OSSafeReleaseNULL(buffer);
     nabu_touch_stats[4] = nabu_touch_stats[4] + 1;
     nabu_touch_stats[5] = static_cast<uint32_t>(result);
+    if (!firstReportLogged) {
+      firstReportLogged = true;
+      TLOG("first HID report slot=%u result=%#x", slot, static_cast<unsigned>(result));
+    }
   }
 
 public:
@@ -564,7 +623,14 @@ public:
     if (inputLoop) { inputLoop->runAction(&NabuTouchHid::sendAction, this, const_cast<Frame *>(&frame)); }
   }
   IOWorkLoop *getWorkLoop() const override { return inputLoop; }
-  OSString *newTransportString() const override { return OSString::withCString("SPI"); }
+  OSString *newTransportString() const override
+  {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    return OSString::withCString("Virtual");
+#else
+    return OSString::withCString("SPI");
+#endif
+  }
   OSString *newProductString() const override { return OSString::withCString("nabu NT36523 touch"); }
   IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override
   {
@@ -580,14 +646,19 @@ public:
     uint32_t value = 1;
     if (PE_parse_boot_argn("nabu-touch-edge", &value, sizeof(value))) { edgeEnabled = value != 0; }
 #endif
-    // Matching and routing contract of the original generic event driver and backboardd:
-    // generic personality, built-in main-display digitizer, one collection per report,
-    // no edge band removed, and no displayUUID.
+    // Matching and routing contract for both iPadOS backboardd and macOS 27.3 WindowServer:
+    // generic personality, built-in main-display digitizer (0x0D/0x04), one collection per report,
+    // no edge band removed, plus kUSBContainerID + displayUUID on macOS.
     setProperty("HIDDefaultBehavior", true);
+    setProperty("PrimaryUsagePage", static_cast<unsigned long long>(0x0d), 32);
+    setProperty("PrimaryUsage", static_cast<unsigned long long>(0x04), 32);
     setProperty("Built-In", true);
     setProperty("DisplayIntegrated", true);
     setProperty("DigitizerCollectionDispatch", true);
     setProperty("AbsoluteAxisBoundsRemovalPercentage", 0ull, 32);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    publishContainerID();
+#endif
     return IOHIDDevice::start(provider);
   }
   void stop(IOService *provider) override { IOHIDDevice::stop(provider); }
@@ -795,7 +866,7 @@ void touchThread(void *, wait_result_t)
     if (mach_absolute_time() > nextStatus) {
       TLOG("status reads=%u fingers=%u bad-sum=%u reports=%u last=%#x latch=%u", nabu_touch_stats[1],
            nabu_touch_stats[2], nabu_touch_stats[3], nabu_touch_stats[4], nabu_touch_stats[5], nabu_touch_stats[6]);
-      nextStatus = deadlineUs(60000000);
+      nextStatus = deadlineUs(30000000);
     }
     IOSleep(8);
   }
