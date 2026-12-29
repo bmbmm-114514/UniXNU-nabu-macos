@@ -1117,6 +1117,13 @@ IOReturn A640State::startCp()
     if(status) {
         return status;
     }
+    {
+        uint64_t t0=0,t1=0;
+        const IOReturn tr0=timer_.read(&t0);
+        const IOReturn tr1=timer_.read(&t1);
+        IOLog("NabuGPU: timer_probe tr0=%08x t0=%llu tr1=%08x t1=%llu\n",
+            uint32_t(tr0),(unsigned long long)t0,uint32_t(tr1),(unsigned long long)t1);
+    }
     info_={};
     info_.chip_id=resources_.chipId;          /* ADT qcom,chipid 0x06040001 */
     info_.gmem_bytes=resources_.gmemBytes;    /* ADT 0x100000 */
@@ -1129,6 +1136,13 @@ IOReturn A640State::startCp()
     info_.macrotile_mode=0;                   /* 4 channels; 8-channel mode starts at UBWC 3.1. */
     info_.ubwc_version=resources_.ubwcMode;   /* ADT qcom,ubwc-mode 3 */
     info_.flags=NativeAdrenoDeviceClientIova; /* import capabilities come from the VM */
+    {
+        uint32_t ownedCoherentArg=0;
+        PE_parse_boot_argn("gpu-owned-coherent",&ownedCoherentArg,sizeof(ownedCoherentArg));
+        if(ownedCoherentArg==1 && gpuContext_.vm() && gpuContext_.vm()->cachedCoherentImports()) {
+            info_.flags|=NativeAdrenoDeviceCachedCoherent;
+        }
+    }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     const NativeAdrenoIntegration callbacks={nabuMacosDisplayCall,nabuMacosDisplayMemory,
         nullptr,nullptr};

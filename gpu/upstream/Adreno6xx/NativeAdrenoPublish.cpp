@@ -214,7 +214,7 @@ uint32_t boProfileDumpBusy=0;
 
 /* Bounded ramoops/serial telemetry counters for ABI v2 bring-up. */
 uint32_t gLogOpens=0,gLogRefusals=0,gLogMarks=0,gLogStreams=0;
-uint32_t gLogQueries=0,gLogDevInfos=0,gLogSubmits=0,gLogErrors=0;
+uint32_t gLogQueries=0,gLogDevInfos=0,gLogTimestamps=0,gLogSubmits=0,gLogErrors=0;
 
 /* Debounced 0x7fff / 0x7ffe streamed text buffer for IOLog visibility (256 B so full refusal/contract lines never truncate). */
 IOLock *gStreamLock=nullptr;
@@ -978,9 +978,16 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         if(__atomic_fetch_add(&gLogDevInfos,1,__ATOMIC_RELAXED)<4) {
             const NativeAdrenoAbiDeviceInfo *d=(!status && output && output_size==sizeof(NativeAdrenoAbiDeviceInfo))?
                 static_cast<const NativeAdrenoAbiDeviceInfo *>(output):nullptr;
-            IOLog("NativeAdrenoMetal: devinfo process=%s status=%08x chip=%08x va=%llx+%llx\n",
-                connection->name_,uint32_t(status),d?d->chip_id:0u,
+            IOLog("NativeAdrenoMetal: devinfo process=%s status=%08x chip=%08x flags=%x va=%llx+%llx\n",
+                connection->name_,uint32_t(status),d?d->chip_id:0u,d?d->flags:0u,
                 d?(unsigned long long)d->va_start:0ull,d?(unsigned long long)d->va_size:0ull);
+        }
+    } else if(method==NativeAdrenoMethodGetTimestamp) {
+        if(__atomic_fetch_add(&gLogTimestamps,1,__ATOMIC_RELAXED)<8) {
+            const NativeAdrenoAbiTimestamp *ts=(!status && output && output_size==sizeof(NativeAdrenoAbiTimestamp))?
+                static_cast<const NativeAdrenoAbiTimestamp *>(output):nullptr;
+            IOLog("NativeAdrenoMetal: timestamp process=%s status=%08x ticks=%llu\n",
+                connection->name_,uint32_t(status),ts?(unsigned long long)ts->ticks:0ull);
         }
     } else if(method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest ||
         method==NativeAdrenoMethodSubmitManifestFlex) {
