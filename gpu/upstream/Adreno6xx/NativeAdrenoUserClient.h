@@ -5,11 +5,12 @@
 #include "NativeAdrenoSubmit.h"
 #include "NativeAdrenoTimer.h"
 #include "NativeAdrenoStatus.h"
+#include "NativeAdrenoHandleIndex.h"
 
 /* NativeAdrenoUserClient owns a bounded table of BOs and the queues associated
- * with one connection. A handle stores a slot and its generation so a freed
- * handle cannot identify the next BO allocated in that slot. Allocation takes
- * an entry from a free list; lookup and live-object accounting are constant time.
+ * with one connection. Handles are monotonically assigned compact IDs indexed
+ * in constant time by NativeAdrenoHandleIndex so Turnip's 32-bit gem_handle
+ * table stays dense while freed handles are never reused.
  *
  * The IOKit wrapper removes CPU views before surrendering their final lease.
  * freeBo retires completed submissions, removes the VM mapping and releases
@@ -21,7 +22,6 @@ class NativeAdrenoUserClient final {
     struct Entry {
         NativeAdrenoMemory memory;
         uint64_t handle=0;
-        uint64_t generation=0;
         uint32_t next_free=NativeAdrenoClientMaxObjects;
         uint64_t mapped=0;
         uint64_t iova=0;
@@ -32,17 +32,20 @@ class NativeAdrenoUserClient final {
         uint32_t metadata_bytes=0;
         uint32_t token=0;
         uint32_t mapping_leases=0;
-        uint32_t controlled_mapping_leases=0;
         char metadata[NativeAdrenoAbiMetadataBytes]{};
     };
-    /* open() allocates the entries and links them in ascending slot order. */
+    /* open() allocates entries, handle index and submit scratch buffers on the
+     * heap so large ABI v2 records never sit on the 16 KiB kernel stack. */
     Entry *entries_=nullptr;
+    NativeAdrenoHandleIndex index_;
     size_t entry_count_=0;
     size_t live_count_=0;
     size_t mapped_count_=0;
+    uint64_t next_handle_=1;
     NativeAdrenoSubmitResource *submit_resources_=nullptr;
     NativeAdrenoSubmitBuffer *submit_buffers_=nullptr;
-    NativeAdrenoAbiResourceBudget map_failure_{};
+    NativeAdrenoAbiSubmitScoped *submit_request_=nullptr;
+    NativeAdrenoAbiSubmitManifest *submit_manifest_request_=nullptr;
     uint32_t free_head_=NativeAdrenoClientMaxObjects;
     Queue queues_[NativeAdrenoAbiMaxQueues]{};
     NativeAdrenoVm *vm_=nullptr;
@@ -55,16 +58,21 @@ class NativeAdrenoUserClient final {
     /* Scope on the shared ring and GPU space: this client's queues are the submit object's queues [queue_base_, +MaxQueues), and with a
      * window (window_bytes_ nonzero) every mapping must lie inside [window_start_, +window_bytes_), which GetDeviceInfo reports as the VA. */
     uint32_t queue_base_=0;
-    /* A client owns a queue range once setScope() gave it one or it has submitted into the default one (a single client that never scopes owns
-     * range 0). Before either, queue_base_ is only the default 0, which a scoped client may own, so a check of "this client's own range" would
-     * test someone else's jobs. */
     bool scoped_=false,used_=false;
+    int32_t priority_foreground_=-1,priority_background_=-1;
     uint64_t window_start_=0,window_bytes_=0,window_peak_=0;
     bool open_=false;
+    uint64_t maxBoBytes() const {
+        const uint64_t hard=UINT64_C(1)<<NativeAdrenoAbiMaxBoBytesShift;
+        const uint64_t space=window_bytes_?window_bytes_:(UINT64_C(1)<<input_bits_);
+        return space<hard?space:hard;
+    }
     Entry *find(uint64_t);
     const Entry *find(uint64_t) const;
     Entry *takeEntry();
     void returnEntry(Entry &);
+    IOReturn submitInner(const NativeAdrenoAbiSubmitScoped *,uint32_t max_buffers,bool has_manifest,
+        NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *);
 public:
     NativeAdrenoUserClient()=default;
     ~NativeAdrenoUserClient()=default;
@@ -107,13 +115,16 @@ public:
     IOReturn freeBo(const NativeAdrenoAbiBoFree *);
     IOReturn submit(const NativeAdrenoAbiSubmit *,NativeAdrenoAbiSubmitReply *,
         const NativeAdrenoRingClock *);
-    IOReturn submitV2(const void *,size_t,NativeAdrenoAbiSubmitV2Reply *,
-        const NativeAdrenoAbiSubmitAsync *async=nullptr);
-    IOReturn submitAsync(const void *,size_t,NativeAdrenoAbiAsyncReply *);
-    IOReturn submitCaps(NativeAdrenoAbiSubmitCaps *);
-    IOReturn resourceBudget(NativeAdrenoAbiResourceBudget *) const;
-    IOReturn cpuMap(const NativeAdrenoAbiBoCpuMap *,NativeAdrenoAbiBoCpuMapReply *,bool controlled=false);
-    IOReturn cpuUnmap(const NativeAdrenoAbiBoCpuUnmap *,bool controlled=false);
+    IOReturn submitScoped(const NativeAdrenoAbiSubmitScoped *,NativeAdrenoAbiSubmitReply *,
+        const NativeAdrenoRingClock *);
+    IOReturn submitManifest(const NativeAdrenoAbiSubmitManifest *,NativeAdrenoAbiSubmitReply *,
+        const NativeAdrenoRingClock *);
+    IOReturn submitManifestFlex(const void *input,size_t input_size,NativeAdrenoAbiSubmitReply *,
+        const NativeAdrenoRingClock *);
+    IOReturn getSurfaceGen(const NativeAdrenoAbiSurfaceGenQuery *,NativeAdrenoAbiSurfaceGenReply *);
+    IOReturn setPriority(uint32_t foreground,uint32_t background);
+    IOReturn cpuMap(const NativeAdrenoAbiBoCpuMap *,NativeAdrenoAbiBoCpuMapReply *);
+    IOReturn cpuUnmap(const NativeAdrenoAbiBoCpuUnmap *);
     IOReturn createQueue(NativeAdrenoAbiQueueReply *);
     IOReturn closeQueue(const NativeAdrenoAbiQueue *);
     IOReturn setMetadata(const NativeAdrenoAbiMetadata *);

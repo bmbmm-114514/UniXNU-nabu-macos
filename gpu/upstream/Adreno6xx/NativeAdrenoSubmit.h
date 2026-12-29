@@ -7,6 +7,31 @@
 #include "NativeAdrenoDisplay.h"
 class NativeAdrenoScheduler;
 
+/* Internal A6xx scheduler/submit limits and resource flags (not part of the
+ * NativeAdrenoABI.h v2 wire protocol). */
+enum : uint32_t {
+    NativeAdrenoAbiMaxBoBytesShift = 28, /* 256MiB per object (matches NativeAdrenoMemory budget) */
+    NativeAdrenoAbiMaxQueues = 8,
+    NativeAdrenoSubmitMaxPacketBytes = 262144,
+    NativeAdrenoSubmitMaxIbs = 512,
+    NativeAdrenoSubmitMaxResources = 4096,
+    NativeAdrenoResourceRead = 1,
+    NativeAdrenoResourceWrite = 2,
+    NativeAdrenoFallbackNone = 0,
+    NativeAdrenoFallbackIncompleteTracking = 1,
+    NativeAdrenoFallbackDeviceAddress = 2,
+    NativeAdrenoFallbackDescriptorBuffer = 4,
+    NativeAdrenoFallbackLegacySubmit = 8,
+    NativeAdrenoAsyncVersion = 1,
+    NativeAdrenoAsyncMaxJobs = 64,
+    NativeAdrenoAsyncMaxSyncs = 4096,
+    NativeAdrenoAsyncMaxWaits = 128,
+    NativeAdrenoAsyncMaxSignals = 128,
+    NativeAdrenoAsyncTimeline = 1,
+    NativeAdrenoAsyncWaitAny = 1,
+    NativeAdrenoAsyncWaitPending = 2
+};
+
 struct NativeAdrenoSubmitBuffer {
     uint64_t handle;
     uint64_t iova;

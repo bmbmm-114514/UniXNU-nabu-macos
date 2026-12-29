@@ -19,7 +19,7 @@ extern "C" {volatile uint32_t native_adreno_wc_audit[6];}
 extern "C" {volatile uint32_t native_adreno_fence_wait[8];}
 /* The IBs of the last submissions: [slot] fence, iova low/high, bytes, then the first 28 dwords of the first IB (read as the kernel maps it). */
 extern "C" {volatile uint32_t native_adreno_ib_log[4][4+28];volatile uint32_t native_adreno_ib_log_count;}
-extern "C" {extern uint64_t (*native_adreno_vm_now_us)(void);extern volatile uint32_t native_adreno_method_stats[20][4];}
+extern "C" {extern uint64_t (*native_adreno_vm_now_us)(void);extern volatile uint32_t native_adreno_method_stats[22][4];}
 
 /* Bounded render-path profile for the GPU performance investigation.
  *
@@ -237,9 +237,9 @@ static uint32_t profileLastUs[6];
 static uint32_t profileMapCalls[5];
 static uint64_t profileMapUs[5];
 static uint64_t profileMapMax[5];
-static uint32_t profileLockCalls[NativeAdrenoMethodGetResourceBudget+1];
-static uint64_t profileLockUs[NativeAdrenoMethodGetResourceBudget+1];
-static uint64_t profileLockMax[NativeAdrenoMethodGetResourceBudget+1];
+static uint32_t profileLockCalls[NativeAdrenoMethodSubmitManifestFlex+1];
+static uint64_t profileLockUs[NativeAdrenoMethodSubmitManifestFlex+1];
+static uint64_t profileLockMax[NativeAdrenoMethodSubmitManifestFlex+1];
 static uint64_t profileNow()
 {
     return native_adreno_vm_now_us ? native_adreno_vm_now_us() : 0;
@@ -312,7 +312,7 @@ extern "C" void native_adreno_profile_map(uint32_t pages, uint64_t us)
 }
 extern "C" void native_adreno_profile_lock_wait(uint32_t method, uint64_t us)
 {
-    if (method <= NativeAdrenoMethodGetResourceBudget) {
+    if (method <= NativeAdrenoMethodSubmitManifestFlex) {
         profileEnter();
         profileLockCalls[method] = profileLockCalls[method] + 1;
         profileLockUs[method] += us;
@@ -652,9 +652,9 @@ extern "C" void native_adreno_profile_dump(void)
     static uint32_t mapCalls[5];
     static uint64_t mapUs[5];
     static uint64_t mapMax[5];
-    static uint32_t lockCalls[NativeAdrenoMethodGetResourceBudget+1];
-    static uint64_t lockUs[NativeAdrenoMethodGetResourceBudget+1];
-    static uint64_t lockMax[NativeAdrenoMethodGetResourceBudget+1];
+    static uint32_t lockCalls[NativeAdrenoMethodSubmitManifestFlex+1];
+    static uint64_t lockUs[NativeAdrenoMethodSubmitManifestFlex+1];
+    static uint64_t lockMax[NativeAdrenoMethodSubmitManifestFlex+1];
     SubmitFailure failure,resource_failure;
     uint64_t v2[8];
     uint64_t aliases[4];
@@ -678,7 +678,7 @@ extern "C" void native_adreno_profile_dump(void)
         mapUs[at] = profileMapUs[at];
         mapMax[at] = profileMapMax[at];
     }
-    for (unsigned at = 0; at <= NativeAdrenoMethodGetResourceBudget; ++at) {
+    for (unsigned at = 0; at <= NativeAdrenoMethodSubmitManifestFlex; ++at) {
         lockCalls[at] = profileLockCalls[at];
         lockUs[at] = profileLockUs[at];
         lockMax[at] = profileLockMax[at];

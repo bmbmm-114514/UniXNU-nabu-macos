@@ -101,7 +101,8 @@ class AGXDeviceUserClient;
 static AGXDeviceUserClient *gMailboxOwner=nullptr;
 void nativeAdrenoMailboxPoller(void *,wait_result_t);
 static IOReturn runCore(AGXDeviceUserClient *,uint32_t method,const void *input,size_t input_size,void *output,size_t output_size);
-static uint32_t activeCoreCalls[NativeAdrenoMethodGetResourceBudget+1]{};
+static uint32_t activeCoreCalls[NativeAdrenoMethodSubmitManifestFlex+1]{};
+extern "C" {extern volatile uint32_t native_adreno_method_stats[22][4];volatile uint32_t native_adreno_pass_count,native_adreno_pipe_count;}
 
 /* The two sandbox gates IOServiceOpen applies after newUserClient (XNU IOUserClient.cpp is_io_service_open_extended): the MACF open check on
  * the client object and the sandbox's filter resolver. They are run here for the caller too, only to record which one refuses it. */
@@ -141,7 +142,6 @@ static constexpr char kRenderServer[]="WindowServer";
 static constexpr char kRenderServer[]="backboardd";
 #endif
 enum : unsigned {NativeAdrenoMaxClients=4};
-static NativeAdrenoAbiResourceBudget resourceBudgets[NativeAdrenoMaxClients]{};
 static const struct {uint64_t start,bytes;} kClientWindows[NativeAdrenoMaxClients]={
     {0x20000000ull,0x40000000ull},{0x60000000ull,0x0AAA9000ull},{0x6AAA9000ull,0x0AAA9000ull},{0x75552000ull,0x0AAA9000ull}};
 
@@ -164,6 +164,7 @@ struct Published {
     IOLock *lock=nullptr;
     IOLock *export_lock=nullptr; /* Serializes optional persistent-log fragment writes. */
     thread_call_t completionCall=nullptr;
+    thread_call_t streamFlushCall=nullptr;
     uint32_t completionEvent=0;
     uint32_t interruptFailure=0;
     IOService *service=nullptr;
@@ -207,30 +208,53 @@ void completionWorker(thread_call_param_t,thread_call_param_t)
     IOLockUnlock(g.lock);
 }
 
-/* BoProfileRecords retains one Vulkan device's counters, bins and slow events.
- * The connection generation and device ID identify the reporting owner. Closed
- * records remain available to USB until their connection slot or storage is reused. */
-struct BoProfileRecords {
-    uint64_t generation=0;
-    uint64_t device_id=0;
-    unsigned connection_slot=0;
-    bool active=false;
-    char name[20]{};
-    NativeAdrenoAbiBoProfile counters{};
-    NativeAdrenoAbiBoProfile budget{};
-    NativeAdrenoAbiBoProfile sizes[NativeAdrenoBoProfileSizeCount]{};
-    NativeAdrenoAbiBoProfile usages[NativeAdrenoBoProfileUsageCount]{};
-    NativeAdrenoAbiBoProfile slow[NativeAdrenoBoProfileSlowCount]{};
-};
-
-enum : unsigned {BoProfileSources=8};
-BoProfileRecords boProfiles[BoProfileSources];
-BoProfileRecords boProfileSnapshot;
 NativeAdrenoMemoryDiagnostics kernelBoProfileSnapshot;
-uint64_t boProfileClientGenerations[NativeAdrenoMaxClients]{};
-uint64_t boProfileGeneration=0;
 uint64_t kernelBoProfileSequence=0;
 uint32_t boProfileDumpBusy=0;
+
+/* Bounded ramoops/serial telemetry counters for ABI v2 bring-up. */
+uint32_t gLogOpens=0,gLogRefusals=0,gLogMarks=0,gLogStreams=0;
+uint32_t gLogQueries=0,gLogDevInfos=0,gLogSubmits=0,gLogErrors=0;
+
+/* Debounced 0x7fff / 0x7ffe streamed text buffer for IOLog visibility. */
+IOLock *gStreamLock=nullptr;
+char gStreamWho[20]{};
+char gStreamText[64]{};
+uint32_t gStreamKind=0;
+uint32_t gStreamLen=0;
+bool gStreamDirty=false;
+
+void flushStreamLogNow()
+{
+    if(!gStreamLock) {
+        return;
+    }
+    char who[20]{},text[64]{};
+    uint32_t kind=0;
+    bool emit=false;
+    IOLockLock(gStreamLock);
+    if(gStreamDirty && gStreamLen) {
+        memcpy(who,gStreamWho,sizeof(who));
+        memcpy(text,gStreamText,sizeof(text));
+        kind=gStreamKind;
+        gStreamDirty=false;
+        if(gLogStreams<32) {
+            ++gLogStreams;
+            emit=true;
+        }
+    }
+    IOLockUnlock(gStreamLock);
+    if(emit) {
+        who[sizeof(who)-1]=0;
+        text[sizeof(text)-1]=0;
+        IOLog("NativeAdrenoMetal: stream process=%s kind=%04x text=%s\n",who,kind,text);
+    }
+}
+
+void streamFlushWorker(thread_call_param_t,thread_call_param_t)
+{
+    flushStreamLogNow();
+}
 
 void sanitizeProfileName(char *name,size_t length)
 {
@@ -244,173 +268,6 @@ void sanitizeProfileName(char *name,size_t length)
         }
     }
     name[length-1]=0;
-}
-
-bool validBoProfile(const NativeAdrenoAbiBoProfile &record)
-{
-    if(record.version!=NativeAdrenoBoProfileVersion || record.reserved ||
-        !record.sequence || !record.device_id) {
-        return false;
-    }
-    switch(record.kind) {
-        case NativeAdrenoBoProfileCounters:
-        case NativeAdrenoBoProfileBudget:
-            return record.index==0;
-        case NativeAdrenoBoProfileSize:
-            return record.index<NativeAdrenoBoProfileSizeCount;
-        case NativeAdrenoBoProfileUsage:
-            return record.index<NativeAdrenoBoProfileUsageCount;
-        case NativeAdrenoBoProfileSlow:
-            return record.index<NativeAdrenoBoProfileSlowCount &&
-                record.data.slow.operation>=NativeAdrenoBoSlowAllocate &&
-                record.data.slow.operation<=NativeAdrenoBoSlowRetire &&
-                record.data.slow.cache_reason<=NativeAdrenoBoCacheNotRequested &&
-                record.data.slow.elapsed_us>=8000;
-        default:
-            return false;
-    }
-}
-
-void saveBoProfile(BoProfileRecords &records,NativeAdrenoAbiBoProfile &record)
-{
-    NativeAdrenoAbiBoProfile *destination=nullptr;
-    switch(record.kind) {
-        case NativeAdrenoBoProfileCounters:
-            destination=&records.counters;
-            break;
-        case NativeAdrenoBoProfileBudget:
-            destination=&records.budget;
-            break;
-        case NativeAdrenoBoProfileSize:
-            destination=&records.sizes[record.index];
-            record.data.bin.name[0]=0;
-            break;
-        case NativeAdrenoBoProfileUsage:
-            destination=&records.usages[record.index];
-            sanitizeProfileName(record.data.bin.name,sizeof(record.data.bin.name));
-            break;
-        case NativeAdrenoBoProfileSlow:
-            destination=&records.slow[record.index];
-            sanitizeProfileName(record.data.slow.name,sizeof(record.data.slow.name));
-            break;
-    }
-    if(destination && record.sequence>destination->sequence) {
-        *destination=record;
-    }
-}
-
-void printBoProfile(const BoProfileRecords &records)
-{
-    IOLog("NativeAdrenoBO: source name=\"%.*s\" s=%u g=%llu d=%llu active=%u\n",
-        int(sizeof(records.name)-1),records.name,records.connection_slot,records.generation,
-        records.device_id,unsigned(records.active));
-    const NativeAdrenoAbiBoProfile &sample=records.counters;
-    if(sample.sequence) {
-        const NativeAdrenoAbiBoCacheCounters &counts=sample.data.counters;
-        IOLog("NativeAdrenoBO: counter_time s=%u g=%llu d=%llu q=%llu sampled_us=%llu\n",
-            records.connection_slot,records.generation,records.device_id,sample.sequence,sample.sampled_us);
-        IOLog("NativeAdrenoBO: counter_counts s=%u g=%llu d=%llu q=%llu requests=%llu eligible=%llu hits=%llu\n",
-            records.connection_slot,records.generation,records.device_id,sample.sequence,
-            counts.requests,counts.eligible,counts.hits);
-        IOLog("NativeAdrenoBO: counter_imports s=%u g=%llu d=%llu q=%llu misses=%llu imports=%llu\n",
-            records.connection_slot,records.generation,records.device_id,sample.sequence,
-            counts.misses,counts.imports);
-        IOLog("NativeAdrenoBO: counter_bytes s=%u g=%llu d=%llu q=%llu requested_bytes=%llu import_bytes=%llu\n",
-            records.connection_slot,records.generation,records.device_id,sample.sequence,
-            counts.requested_bytes,counts.import_bytes);
-        IOLog("NativeAdrenoBO: miss_shape s=%u g=%llu d=%llu q=%llu empty=%llu size=%llu alignment=%llu\n",
-            records.connection_slot,records.generation,records.device_id,sample.sequence,
-            counts.miss_empty,counts.miss_size,counts.miss_alignment);
-        IOLog("NativeAdrenoBO: miss_attributes s=%u g=%llu d=%llu q=%llu flags=%llu memory_property=%llu pending=%llu\n",
-            records.connection_slot,records.generation,records.device_id,sample.sequence,
-            counts.miss_flags,counts.miss_memory_property,counts.miss_pending);
-        IOLog("NativeAdrenoBO: bypass s=%u g=%llu d=%llu q=%llu fixed=%llu flags=%llu oversize=%llu\n",
-            records.connection_slot,records.generation,records.device_id,sample.sequence,
-            counts.bypass_fixed,counts.bypass_flags,counts.bypass_oversize);
-        IOLog("NativeAdrenoBO: cache_evict s=%u g=%llu d=%llu q=%llu puts=%llu evict_objects=%llu evict_bytes=%llu\n",
-            records.connection_slot,records.generation,records.device_id,sample.sequence,
-            counts.puts,counts.evict_objects,counts.evict_bytes);
-        IOLog("NativeAdrenoBO: cache_evict_reason s=%u g=%llu d=%llu q=%llu iova=%llu allocation=%llu close=%llu\n",
-            records.connection_slot,records.generation,records.device_id,sample.sequence,
-            counts.evict_iova,counts.evict_allocation,counts.evict_close);
-        IOLog("NativeAdrenoBO: cache_objects s=%u g=%llu d=%llu q=%llu cached=%llu peak=%llu pending=%llu\n",
-            records.connection_slot,records.generation,records.device_id,sample.sequence,
-            counts.cached_objects,counts.peak_objects,counts.pending_objects);
-        IOLog("NativeAdrenoBO: cache_bytes s=%u g=%llu d=%llu q=%llu cached=%llu peak=%llu pending=%llu\n",
-            records.connection_slot,records.generation,records.device_id,sample.sequence,
-            counts.cached_bytes,counts.peak_bytes,counts.pending_bytes);
-        IOLog("NativeAdrenoBO: retirement s=%u g=%llu d=%llu q=%llu compatible_pending=%llu pressure_waits=%llu reaped=%llu\n",
-            records.connection_slot,records.generation,records.device_id,sample.sequence,
-            counts.compatible_pending_requests,counts.pressure_waits,counts.reaped);
-        IOLog("NativeAdrenoBO: reporting s=%u g=%llu d=%llu q=%llu slow_total=%llu slow_overwritten=%llu report_failures=%llu\n",
-            records.connection_slot,records.generation,records.device_id,sample.sequence,
-            counts.slow_total,counts.slow_overwritten,counts.report_failures);
-    }
-    const NativeAdrenoAbiBoProfile &budgetRecord=records.budget;
-    if(budgetRecord.sequence) {
-        const NativeAdrenoAbiBoCacheBudget &budget=budgetRecord.data.budget;
-        IOLog("NativeAdrenoBO: budget_time s=%u g=%llu d=%llu q=%llu sampled_us=%llu\n",
-            records.connection_slot,records.generation,records.device_id,budgetRecord.sequence,budgetRecord.sampled_us);
-        IOLog("NativeAdrenoBO: budget_nodes s=%u g=%llu d=%llu q=%llu objects=%llu limit=%llu metadata_bytes=%llu\n",
-            records.connection_slot,records.generation,records.device_id,budgetRecord.sequence,
-            budget.node_objects,budget.node_limit,budget.metadata_bytes);
-        IOLog("NativeAdrenoBO: budget_bytes s=%u g=%llu d=%llu q=%llu cache=%llu reclaim=%llu\n",
-            records.connection_slot,records.generation,records.device_id,budgetRecord.sequence,
-            budget.cache_budget_bytes,budget.reclaim_bytes);
-        IOLog("NativeAdrenoBO: budget_reclaim s=%u g=%llu d=%llu q=%llu high_bytes=%llu low_bytes=%llu\n",
-            records.connection_slot,records.generation,records.device_id,budgetRecord.sequence,
-            budget.reclaim_high_bytes,budget.reclaim_low_bytes);
-    }
-    for(unsigned kind=NativeAdrenoBoProfileSize;kind<=NativeAdrenoBoProfileUsage;++kind) {
-        const unsigned count=kind==NativeAdrenoBoProfileSize?NativeAdrenoBoProfileSizeCount:NativeAdrenoBoProfileUsageCount;
-        const NativeAdrenoAbiBoProfile *bins=kind==NativeAdrenoBoProfileSize?records.sizes:records.usages;
-        for(unsigned index=0;index<count;++index) {
-            const NativeAdrenoAbiBoProfile &entry=bins[index];
-            const NativeAdrenoAbiBoCacheBin &bin=entry.data.bin;
-            if(!entry.sequence || (!bin.requests && !bin.eligible && !bin.hits && !bin.misses &&
-                !bin.compatible_pending_requests)) {
-                continue;
-            }
-            const char *kindName=kind==NativeAdrenoBoProfileSize?"size":"usage";
-            IOLog("NativeAdrenoBO: bin_name name=\"%.*s\" s=%u g=%llu d=%llu q=%llu kind=%s index=%u sampled_us=%llu\n",
-                int(sizeof(bin.name)-1),bin.name,records.connection_slot,records.generation,
-                records.device_id,entry.sequence,kindName,index,entry.sampled_us);
-            IOLog("NativeAdrenoBO: bin_counts s=%u g=%llu d=%llu q=%llu kind=%s index=%u requests=%llu eligible=%llu hits=%llu\n",
-                records.connection_slot,records.generation,records.device_id,entry.sequence,kindName,index,
-                bin.requests,bin.eligible,bin.hits);
-            IOLog("NativeAdrenoBO: bin_misses s=%u g=%llu d=%llu q=%llu kind=%s index=%u misses=%llu compatible_pending=%llu\n",
-                records.connection_slot,records.generation,records.device_id,entry.sequence,kindName,index,
-                bin.misses,bin.compatible_pending_requests);
-            IOLog("NativeAdrenoBO: bin_bytes s=%u g=%llu d=%llu q=%llu kind=%s index=%u upper_bytes=%llu requested_bytes=%llu\n",
-                records.connection_slot,records.generation,records.device_id,entry.sequence,kindName,index,
-                bin.upper_bytes,bin.requested_bytes);
-        }
-    }
-    for(unsigned index=0;index<NativeAdrenoBoProfileSlowCount;++index) {
-        const NativeAdrenoAbiBoProfile &entry=records.slow[index];
-        if(!entry.sequence) {
-            continue;
-        }
-        const NativeAdrenoAbiBoSlowEvent &event=entry.data.slow;
-        IOLog("NativeAdrenoBO: slow_name name=\"%.*s\" s=%u g=%llu d=%llu q=%llu index=%u operation=%u\n",
-            int(sizeof(event.name)-1),event.name,records.connection_slot,records.generation,
-            records.device_id,entry.sequence,index,event.operation);
-        IOLog("NativeAdrenoBO: slow s=%u g=%llu d=%llu q=%llu sampled_us=%llu elapsed_us=%llu bytes=%llu\n",
-            records.connection_slot,records.generation,records.device_id,entry.sequence,
-            entry.sampled_us,event.elapsed_us,event.bytes);
-        IOLog("NativeAdrenoBO: slow_object s=%u g=%llu d=%llu q=%llu alignment=%llu handle=%llu iova=%llx\n",
-            records.connection_slot,records.generation,records.device_id,entry.sequence,
-            event.alignment,event.handle,event.iova);
-        IOLog("NativeAdrenoBO: slow_flags s=%u g=%llu d=%llu q=%llu reason=%u alloc_flags=%x memory_property=%x status=%08x\n",
-            records.connection_slot,records.generation,records.device_id,entry.sequence,
-            event.cache_reason,event.alloc_flags,event.memory_property,event.status);
-        IOLog("NativeAdrenoBO: slow_queue s=%u g=%llu d=%llu q=%llu connection_fence=%u cached_objects=%u pending_objects=%u\n",
-            records.connection_slot,records.generation,records.device_id,entry.sequence,
-            event.connection_fence,event.cached_objects,event.pending_objects);
-        IOLog("NativeAdrenoBO: slow_bytes s=%u g=%llu d=%llu q=%llu cached_bytes=%llu pending_bytes=%llu\n",
-            records.connection_slot,records.generation,records.device_id,entry.sequence,
-            event.cached_bytes,event.pending_bytes);
-    }
 }
 
 void printKernelBoProfile(uint64_t sequence,uint64_t sampled_us)
@@ -501,18 +358,6 @@ void dumpBoProfiles()
     } else {
         IOLog("NativeAdrenoBO: kernel_sample=lock_busy\n");
     }
-    for(unsigned index=0;index<BoProfileSources;++index) {
-        if(!IOLockTryLock(g.lock)) {
-            IOLog("NativeAdrenoBO: sample=lock_busy source_index=%u\n",index);
-            break;
-        }
-        memcpy(&boProfileSnapshot,&boProfiles[index],sizeof(boProfileSnapshot));
-        IOLockUnlock(g.lock);
-
-        if(boProfileSnapshot.generation) {
-            printBoProfile(boProfileSnapshot);
-        }
-    }
     __atomic_store_n(&boProfileDumpBusy,0,__ATOMIC_RELEASE);
 }
 }
@@ -534,7 +379,7 @@ class AGXDeviceUserClient : public IOUserClient {
     bool kernel_=false;
     NativeAdrenoUserClient *core_=nullptr;   /* own core; deleted in free(), so a call that raced the close sees live_ false, never freed memory */
     unsigned slot_=NativeAdrenoMaxClients;
-    uint64_t profileGeneration_=0;
+    uint64_t connectionGeneration_=0;
     char name_[20]{};
     IOLock *legacyCpuLock_=nullptr; /* Serializes legacy lease changes and cached-view teardown. */
     /* One user-view descriptor per BO token, reused by every clientMemoryForType call. IOConnectUnmapMemory64 asks clientMemoryForType for
@@ -542,31 +387,18 @@ class AGXDeviceUserClient : public IOUserClient {
      * unmap a silent no-op, the user PTEs outlived BoCpuUnmap, and BoFree handed pages with a live user mapping to the VM:
      * pmap_assert_free panicked the freeing core and the panic screen parked it (the "BoFree hang", dead touch). */
     struct View {uint32_t token;IOMemoryDescriptor *descriptor;};
-    /* One view per live BO token. The cache must hold every BO the client can have (NativeAdrenoClientMaxObjects): a BO whose view is not
-     * cached makes IOConnectUnmapMemory64 (which asks clientMemoryForType again) a no-op, the user mapping outlives BoFree and the freed pages panic
-     * pmap_assert_free. A cache of 64 held until the render server's hundreds of mapped BOs (int-087). */
+    /* One view per live BO token. The cache must hold every BO the client can have (NativeAdrenoClientMaxObjects). */
     enum {MaxViews=NativeAdrenoClientMaxObjects};
-    View *views_=nullptr;   /* on the heap: 1024 entries would make the client object too big for the kernel allocator's fixed-size classes */
-    /* CpuMapping retains one completed map and the BO lease that prevents its
-     * allocation from being released while the user address remains mapped. */
-    struct CpuMapping {
-        uint64_t handle=0,map_id=0;
-        uint32_t token=0;
-        IOMemoryMap *map=nullptr;
-    };
-    CpuMapping *cpuMappings_=nullptr;
-    uint64_t nextCpuMapId_=0;
+    View *views_=nullptr;   /* on the heap: 4096 entries would make the client object too big for the kernel allocator's fixed-size classes */
     IOReturn dropViews(uint32_t token);
     IOReturn legacyMemoryForType(UInt32,IOOptionBits *,IOMemoryDescriptor **);
     IOReturn runLegacyCpuMapping(uint32_t,const void *,size_t,void *,size_t);
-    IOReturn mapCpu(const NativeAdrenoAbiBoCpuMapV2 &,NativeAdrenoAbiBoCpuMapV2Reply &);
-    IOReturn unmapCpu(const NativeAdrenoAbiBoCpuUnmapV2 &);
-    IOReturn dropCpuMappings();
     static IOReturn action(OSObject *target,void *reference,IOExternalMethodArguments *arguments);
     IOReturn run(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size);
 public:
     bool initializeMethodLocks();
     void setHandoffOnly() {handoffOnly_=true;}
+    unsigned slot() const {return slot_;}
     IOReturn mount(bool kernel,unsigned connection_limit);
     friend IOReturn runCore(AGXDeviceUserClient *,uint32_t,const void *,size_t,void *,size_t);
     friend void nativeAdrenoMailboxPoller(void *,wait_result_t);
@@ -667,7 +499,7 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
             IOLockUnlock(g.lock);
             continue;
         }
-        const uint64_t generation=owner->profileGeneration_;
+        const uint64_t generation=owner->connectionGeneration_;
         const uint32_t request=gMailboxWords[1];
         if((generation==lastGeneration && request==last) || request==gMailboxWords[2]) {
             IOLockUnlock(g.lock);
@@ -702,7 +534,7 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
         }
 
         IOLockLock(g.lock);
-        if(gMailboxOwner==owner && owner->profileGeneration_==generation && gMailboxWords[1]==request) {
+        if(gMailboxOwner==owner && owner->connectionGeneration_==generation && gMailboxWords[1]==request) {
             if(!status) {
                 memcpy(const_cast<uint32_t *>(gMailboxWords)+0x200,output,out_size);
             }
@@ -770,13 +602,8 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,unsigned connection_limit)
                 strlcpy(g.slot_names[slot],name_,sizeof(g.slot_names[slot]));
             }
             if(!kernel) {
-                profileGeneration_=++boProfileGeneration;
-                boProfileClientGenerations[slot]=profileGeneration_;
-                for(auto &profile:boProfiles) {
-                    if(profile.generation && profile.connection_slot==slot) {
-                        memset(&profile,0,sizeof(profile));
-                    }
-                }
+                static uint64_t nextGeneration=0;
+                connectionGeneration_=++nextGeneration;
             }
             ++g.opened;
             if(record) {
@@ -789,7 +616,7 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,unsigned connection_limit)
         }
     }
     /* The mailbox page and its poller serve the render server's connection only. */
-    if(ok && !kernel && slot==0 && !strncmp(name_,"backboardd",sizeof name_)) {
+    if(ok && !kernel && slot==0 && !strncmp(name_,kRenderServer,sizeof name_)) {
         if(!gMailbox) {
             gMailbox=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,4096,4096);
             if(gMailbox) {gMailboxWords=static_cast<volatile uint32_t *>(gMailbox->getBytesNoCopy());memset(const_cast<uint32_t *>(gMailboxWords),0,4096);}
@@ -859,160 +686,6 @@ IOReturn AGXDeviceUserClient::dropViews(uint32_t token)
         view->release();
     }
 }
-IOReturn AGXDeviceUserClient::mapCpu(const NativeAdrenoAbiBoCpuMapV2 &request,
-    NativeAdrenoAbiBoCpuMapV2Reply &reply)
-{
-    if(request.version!=NativeAdrenoCpuMapVersion || request.flags || (request.address&4095)) {
-        return kIOReturnBadArgument;
-    }
-
-    IOLockLock(g.lock);
-    if(!live_ || closing_ || viewTeardownStatus_ || g.failed || kernel_) {
-        IOLockUnlock(g.lock);
-        return kIOReturnNotReady;
-    }
-    if(nextCpuMapId_==UINT64_MAX) {
-        IOLockUnlock(g.lock);
-        return kIOReturnNoResources;
-    }
-    if(!cpuMappings_) {
-        cpuMappings_=IONewZero(CpuMapping,MaxViews);
-    }
-    if(!cpuMappings_) {
-        IOLockUnlock(g.lock);
-        return kIOReturnNoMemory;
-    }
-    CpuMapping *destination=nullptr;
-    for(size_t index=0;index<MaxViews;++index) {
-        if(!cpuMappings_[index].map_id) {
-            destination=&cpuMappings_[index];
-            break;
-        }
-    }
-    if(!destination) {
-        IOLockUnlock(g.lock);
-        return kIOReturnNoResources;
-    }
-
-    NativeAdrenoAbiBoCpuMap leaseRequest{request.handle};
-    NativeAdrenoAbiBoCpuMapReply lease{};
-    IOReturn status=core_->cpuMap(&leaseRequest,&lease,true);
-    if(status) {
-        IOLockUnlock(g.lock);
-        return status;
-    }
-    NativeAdrenoMemory *backing=core_->memoryOf(request.handle);
-    IOMemoryDescriptor *descriptor=backing?backing->descriptor():nullptr;
-    IOMemoryMap *map=nullptr;
-    if(descriptor && request.address<=UINT64_MAX-lease.bytes) {
-        /* Default cache flags preserve the allocation's mode in its memory entry.
-         * A unique map gives each returned ID an independent unmap lifetime. */
-        const IOOptionBits options=kIOMapUnique|(request.address?0:kIOMapAnywhere);
-        map=descriptor->createMappingInTask(current_task(),request.address,options,0,lease.bytes);
-    }
-    if(map && map->getAddress() && map->getLength()==lease.bytes &&
-        (!request.address || map->getAddress()==request.address)) {
-        destination->handle=request.handle;
-        destination->map_id=++nextCpuMapId_;
-        destination->token=lease.token;
-        destination->map=map;
-        reply={destination->map_id,map->getAddress(),map->getLength()};
-        IOLockUnlock(g.lock);
-        return kIOReturnSuccess;
-    }
-
-    if(map) {
-        status=map->unmap();
-        if(status) {
-            destination->handle=request.handle;
-            destination->map_id=++nextCpuMapId_;
-            destination->token=lease.token;
-            destination->map=map;
-            viewTeardownStatus_=status;
-            backing->quarantine();
-            IOLockUnlock(g.lock);
-            return status;
-        }
-        map->release();
-    }
-    NativeAdrenoAbiBoCpuUnmap undo{request.handle,lease.token,0};
-    status=core_->cpuUnmap(&undo,true);
-    if(status) {
-        viewTeardownStatus_=status;
-        if(backing) {
-            backing->quarantine();
-        }
-    }
-    IOLockUnlock(g.lock);
-    return status?status:kIOReturnNoMemory;
-}
-
-IOReturn AGXDeviceUserClient::unmapCpu(const NativeAdrenoAbiBoCpuUnmapV2 &request)
-{
-    if(!request.handle || !request.map_id) {
-        return kIOReturnBadArgument;
-    }
-
-    IOLockLock(g.lock);
-    if(!live_ || viewTeardownStatus_) {
-        const IOReturn status=viewTeardownStatus_?viewTeardownStatus_:kIOReturnNotReady;
-        IOLockUnlock(g.lock);
-        return status;
-    }
-    CpuMapping *mapping=nullptr;
-    for(size_t index=0;cpuMappings_ && index<MaxViews;++index) {
-        if(cpuMappings_[index].map_id==request.map_id && cpuMappings_[index].handle==request.handle) {
-            mapping=&cpuMappings_[index];
-            break;
-        }
-    }
-    if(!mapping) {
-        IOLockUnlock(g.lock);
-        return kIOReturnBadArgument;
-    }
-
-    IOReturn status=mapping->map->unmap();
-    if(!status) {
-        NativeAdrenoAbiBoCpuUnmap lease{mapping->handle,mapping->token,0};
-        status=core_->cpuUnmap(&lease,true);
-    }
-    if(status) {
-        viewTeardownStatus_=status;
-        if(NativeAdrenoMemory *backing=core_->memoryOf(mapping->handle)) {
-            backing->quarantine();
-        }
-        IOLockUnlock(g.lock);
-        return status;
-    }
-    IOMemoryMap *map=mapping->map;
-    *mapping={};
-    IOLockUnlock(g.lock);
-    map->release();
-    return kIOReturnSuccess;
-}
-
-IOReturn AGXDeviceUserClient::dropCpuMappings()
-{
-    for(;;) {
-        NativeAdrenoAbiBoCpuUnmapV2 request{};
-        IOLockLock(g.lock);
-        const IOReturn previous=viewTeardownStatus_;
-        for(size_t index=0;!previous && cpuMappings_ && index<MaxViews;++index) {
-            if(cpuMappings_[index].map_id) {
-                request={cpuMappings_[index].handle,cpuMappings_[index].map_id};
-                break;
-            }
-        }
-        IOLockUnlock(g.lock);
-        if(previous || !request.map_id) {
-            return previous;
-        }
-        const IOReturn status=unmapCpu(request);
-        if(status) {
-            return status;
-        }
-    }
-}
 
 IOReturn AGXDeviceUserClient::clientClose()
 {
@@ -1023,23 +696,13 @@ IOReturn AGXDeviceUserClient::clientClose()
         thread_call_enter(g.completionCall);
     }
     IOLockWakeup(g.lock,&g.completionEvent,false);
-    if(!kernel_ && slot_<NativeAdrenoMaxClients) {
-        for(auto &profile:boProfiles) {
-            if(profile.generation==profileGeneration_ && profile.connection_slot==slot_) {
-                profile.active=false;
-            }
-        }
-    }
     AGXDeviceUserClient *mailbox=nullptr;
     if(gMailboxOwner==this) {mailbox=gMailboxOwner;gMailboxOwner=nullptr;}
     IOLockUnlock(g.lock);
     if(handoffOnly_ && integration.displayClose)integration.displayClose(this);
 
     IOLockLock(legacyCpuLock_);
-    IOReturn status=dropCpuMappings();
-    if(!status) {
-        status=dropViews(0);
-    }
+    IOReturn status=dropViews(0);
     IOLockUnlock(legacyCpuLock_);
     IOLockLock(g.lock);
     if(!status && live_) {
@@ -1079,14 +742,7 @@ IOReturn AGXDeviceUserClient::clientClose()
 }
 void AGXDeviceUserClient::free()
 {
-    IOReturn status=dropCpuMappings();
-    if(!status) {
-        status=dropViews(0);
-    }
-    if(!status && cpuMappings_) {
-        IODelete(cpuMappings_,CpuMapping,MaxViews);
-        cpuMappings_=nullptr;
-    }
+    const IOReturn status=dropViews(0);
     if(!status && views_) {IODelete(views_,View,MaxViews);views_=nullptr;}
     /* Still live only when a teardown failed: its objects stay referenced by the VM and the ring, so the core is kept, not freed. */
     if(core_ && !live_) {delete core_;core_=nullptr;}
@@ -1214,7 +870,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
     }
     /* Concurrent core calls retain one active count per method. The diagnostic
      * marker names a method that is still inside the driver. */
-    if(method<=NativeAdrenoMethodGetResourceBudget) {
+    if(method<=NativeAdrenoMethodSubmitManifestFlex) {
         ++activeCoreCalls[method];
     }
     native_adreno_metal_diag.inflight=method+1;
@@ -1230,18 +886,6 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         timeoutNs=legacyPoll.timeout_ns;
         legacyPoll.timeout_ns=0;
         waitInput=&legacyPoll;
-        sleepingWait=true;
-    } else if(method==NativeAdrenoMethodSyncWait && input && input_size==sizeof(NativeAdrenoAbiSyncWait)) {
-        timeoutNs=static_cast<const NativeAdrenoAbiSyncWait *>(input)->timeout_ns;
-        sleepingWait=true;
-    } else if(method==NativeAdrenoMethodWaitCompletion && input && input_size==sizeof(NativeAdrenoAbiCompletionWait)) {
-        timeoutNs=static_cast<const NativeAdrenoAbiCompletionWait *>(input)->timeout_ns;
-        sleepingWait=true;
-    } else if(method==NativeAdrenoMethodWaitCapacity && input && input_size==sizeof(NativeAdrenoAbiCapacityWait)) {
-        timeoutNs=static_cast<const NativeAdrenoAbiCapacityWait *>(input)->timeout_ns;
-        sleepingWait=true;
-    } else if(method==NativeAdrenoMethodWaitBoIdle && input && input_size==sizeof(NativeAdrenoAbiBoWait)) {
-        timeoutNs=static_cast<const NativeAdrenoAbiBoWait *>(input)->timeout_ns;
         sleepingWait=true;
     }
     if(sleepingWait) {
@@ -1286,8 +930,8 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         if(lockBegan && g.clock.now_us) {
             native_adreno_profile_lock_wait(method,entryLockWait+g.clock.now_us(g.clock.cookie)-lockBegan);
         }
-        if(method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitV2 ||
-            method==NativeAdrenoMethodSubmitAsync) {
+        if(method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest ||
+            method==NativeAdrenoMethodSubmitManifestFlex) {
             native_adreno_profile_set_client(connection->name_);
         }
         status=connection->live_ && !connection->closing_ && !connection->viewTeardownStatus_ && (!g.failed || method==NativeAdrenoMethodGetStatus)?
@@ -1299,25 +943,17 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             IOLockWakeup(g.lock,&g.completionEvent,false);
             thread_call_enter(g.completionCall);
         }
-        if(method==NativeAdrenoMethodSubmitAsync || method==NativeAdrenoMethodSyncSignal) {
-            IOLockWakeup(g.lock,&g.completionEvent,false);
-        }
-        if(connection->live_ && connection->slot_<NativeAdrenoMaxClients &&
-            (method==NativeAdrenoMethodBoMap || method==NativeAdrenoMethodBoFree ||
-             method==NativeAdrenoMethodGetResourceBudget)) {
-            connection->core_->resourceBudget(&resourceBudgets[connection->slot_]);
-        }
         if(method==NativeAdrenoMethodBoMap && !status && connection->live_ && !connection->kernel_)
             if(NativeAdrenoClientRecord *record=clientRecord(connection->name_))
                 if(connection->core_->windowPeak()>>20>record->peak_mib)record->peak_mib=uint32_t(connection->core_->windowPeak()>>20);
         IOLockUnlock(g.lock);
     }
     IOLockLock(g.lock);
-    if(method<=NativeAdrenoMethodGetResourceBudget) {
+    if(method<=NativeAdrenoMethodSubmitManifestFlex) {
         --activeCoreCalls[method];
     }
     native_adreno_metal_diag.inflight=0;
-    for(unsigned active=0;active<=NativeAdrenoMethodGetResourceBudget;++active) {
+    for(unsigned active=0;active<=NativeAdrenoMethodSubmitManifestFlex;++active) {
         if(activeCoreCalls[active]) {
             native_adreno_metal_diag.inflight=active+1;
             break;
@@ -1327,81 +963,72 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
     native_adreno_metal_diag.last_selector=method;
     native_adreno_metal_diag.last_status=uint32_t(status);
     IOLockUnlock(g.lock);
+    /* Bounded IOLog telemetry outside g.lock for ABI v2 handshake & rendering bring-up. */
+    if(method==NativeAdrenoMethodQuery) {
+        if(__atomic_fetch_add(&gLogQueries,1,__ATOMIC_RELAXED)<8) {
+            const NativeAdrenoAbiParams *p=(!status && output && output_size==sizeof(NativeAdrenoAbiParams))?
+                static_cast<const NativeAdrenoAbiParams *>(output):nullptr;
+            IOLog("NativeAdrenoMetal: query process=%s status=%08x abi=%u flags=%03x max_bo=%llu\n",
+                connection->name_,uint32_t(status),p?p->abi_version:0u,p?p->flags:0u,
+                p?(unsigned long long)p->max_bo_bytes:0ull);
+        }
+    } else if(method==NativeAdrenoMethodGetDeviceInfo) {
+        if(__atomic_fetch_add(&gLogDevInfos,1,__ATOMIC_RELAXED)<4) {
+            const NativeAdrenoAbiDeviceInfo *d=(!status && output && output_size==sizeof(NativeAdrenoAbiDeviceInfo))?
+                static_cast<const NativeAdrenoAbiDeviceInfo *>(output):nullptr;
+            IOLog("NativeAdrenoMetal: devinfo process=%s status=%08x chip=%08x va=%llx+%llx\n",
+                connection->name_,uint32_t(status),d?d->chip_id:0u,
+                d?(unsigned long long)d->va_start:0ull,d?(unsigned long long)d->va_size:0ull);
+        }
+    } else if(method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest ||
+        method==NativeAdrenoMethodSubmitManifestFlex) {
+        const bool logOk=__atomic_fetch_add(&gLogSubmits,1,__ATOMIC_RELAXED)<12;
+        const bool logErr=status && __atomic_fetch_add(&gLogErrors,1,__ATOMIC_RELAXED)<8;
+        if(logOk || logErr) {
+            const uint64_t fence=(!status && output && output_size==sizeof(NativeAdrenoAbiSubmitReply))?
+                static_cast<const NativeAdrenoAbiSubmitReply *>(output)->fence:0;
+            IOLog("NativeAdrenoMetal: submit process=%s m=%u status=%08x in=%zu fence=%llu\n",
+                connection->name_,method,uint32_t(status),input_size,(unsigned long long)fence);
+        }
+    } else if(status && !(method==NativeAdrenoMethodWaitFence && status==kIOReturnTimeout)) {
+        if(__atomic_fetch_add(&gLogErrors,1,__ATOMIC_RELAXED)<8) {
+            IOLog("NativeAdrenoMetal: err process=%s m=%u status=%08x in=%zu out=%zu\n",
+                connection->name_,method,uint32_t(status),input_size,output_size);
+        }
+    }
     return status;
 }
 IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size)
 {
-    if(method==NativeAdrenoMethodBoCpuMapV2) {
-        if(!input || input_size!=sizeof(NativeAdrenoAbiBoCpuMapV2) ||
-            !output || output_size!=sizeof(NativeAdrenoAbiBoCpuMapV2Reply)) {
+    if(method==NativeAdrenoMethodNote) {
+        if(!input || input_size!=sizeof(NativeAdrenoAbiNote) || output_size) {
             return kIOReturnBadArgument;
         }
-        NativeAdrenoAbiBoCpuMapV2 request{};
-        NativeAdrenoAbiBoCpuMapV2Reply reply{};
-        memcpy(&request,input,sizeof(request));
-        const IOReturn status=mapCpu(request,reply);
-        if(!status) {
-            memcpy(output,&reply,sizeof(reply));
+        NativeAdrenoAbiNote note{};
+        memcpy(&note,input,sizeof(note));
+        if((note.kind!=NativeAdrenoNotePass && note.kind!=NativeAdrenoNotePipeline) ||
+            note.count>NativeAdrenoNoteWords) {
+            return kIOReturnBadArgument;
         }
-        return status;
+        if(note.kind==NativeAdrenoNotePass) {
+            __atomic_fetch_add(&native_adreno_pass_count,1,__ATOMIC_RELAXED);
+        } else {
+            __atomic_fetch_add(&native_adreno_pipe_count,1,__ATOMIC_RELAXED);
+        }
+        return kIOReturnSuccess;
     }
-    if(method==NativeAdrenoMethodBoCpuUnmapV2) {
-        if(!input || input_size!=sizeof(NativeAdrenoAbiBoCpuUnmapV2) || output_size) {
+    if(method==NativeAdrenoMethodSetPriority) {
+        if(!input || input_size!=sizeof(NativeAdrenoAbiPriority) || output_size) {
             return kIOReturnBadArgument;
         }
-        NativeAdrenoAbiBoCpuUnmapV2 request{};
+        NativeAdrenoAbiPriority request{};
         memcpy(&request,input,sizeof(request));
-        return unmapCpu(request);
-    }
-    if(method==NativeAdrenoMethodReportBoProfile) {
-        if(!input || input_size!=sizeof(NativeAdrenoAbiBoProfile) || output_size) {
-            return kIOReturnBadArgument;
-        }
-        NativeAdrenoAbiBoProfile record{};
-        memcpy(&record,input,sizeof(record));
-        if(!validBoProfile(record)) {
-            return kIOReturnBadArgument;
-        }
-
         IOLockLock(g.lock);
-        const bool current=live_ && !closing_ && !kernel_ && slot_<NativeAdrenoMaxClients &&
-            g.slots[slot_] && boProfileClientGenerations[slot_]==profileGeneration_;
-        IOReturn status=kIOReturnNotReady;
-        if(current) {
-            BoProfileRecords *destination=nullptr;
-            BoProfileRecords *unused=nullptr;
-            BoProfileRecords *closed=nullptr;
-            for(auto &profile:boProfiles) {
-                if(profile.generation==profileGeneration_ && profile.connection_slot==slot_ &&
-                    profile.device_id==record.device_id) {
-                    destination=&profile;
-                    break;
-                }
-                if(!profile.generation && !unused) {
-                    unused=&profile;
-                } else if(!profile.active && !closed) {
-                    closed=&profile;
-                }
-            }
-            if(!destination) {
-                destination=unused?unused:closed;
-                if(destination) {
-                    memset(destination,0,sizeof(*destination));
-                    destination->generation=profileGeneration_;
-                    destination->device_id=record.device_id;
-                    destination->connection_slot=slot_;
-                    destination->active=true;
-                    memcpy(destination->name,name_,sizeof(destination->name));
-                    sanitizeProfileName(destination->name,sizeof(destination->name));
-                }
-            }
-            if(destination) {
-                saveBoProfile(*destination,record);
-                status=kIOReturnSuccess;
-            } else {
-                status=kIOReturnNoResources;
-            }
-        }
+        const IOReturn status=live_ && !closing_ && !viewTeardownStatus_?
+            core_->setPriority(request.foreground,request.background):kIOReturnNotReady;
+        native_adreno_metal_diag.calls=native_adreno_metal_diag.calls+1;
+        native_adreno_metal_diag.last_selector=method;
+        native_adreno_metal_diag.last_status=uint32_t(status);
         IOLockUnlock(g.lock);
         return status;
     }
@@ -1417,7 +1044,7 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
         Piece piece{};
         if(input && input_size>=sizeof(piece))memcpy(&piece,input,sizeof(piece));
         const bool valid=!output_size && input && input_size>=sizeof(piece) && piece.bytes && piece.bytes<=NativeAdrenoExportMaxPiece &&
-            input_size==sizeof(piece)+piece.bytes && !strncmp(caller,"backboardd",sizeof caller);
+            input_size==sizeof(piece)+piece.bytes && !strncmp(caller,kRenderServer,sizeof caller);
         IOLockLock(g.export_lock);
         const int stored=valid && integration.exportPut?integration.exportPut(piece.generation,piece.total,piece.offset,
             static_cast<const uint8_t *>(input)+sizeof(piece),piece.bytes):-1;
@@ -1452,11 +1079,18 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
         native_adreno_metal_diag.inflight=method+1;
         const IOReturn status=live_ && !closing_ && !viewTeardownStatus_?
             core_->importBo(&request,current_task(),&reply):kIOReturnNotReady;
+        native_adreno_method_stats[NativeAdrenoMethodBoImport][0]=native_adreno_method_stats[NativeAdrenoMethodBoImport][0]+1;
+        if(status)native_adreno_method_stats[NativeAdrenoMethodBoImport][1]=native_adreno_method_stats[NativeAdrenoMethodBoImport][1]+1;
+        native_adreno_method_stats[NativeAdrenoMethodBoImport][2]=uint32_t(status);
         native_adreno_metal_diag.inflight=previousInflight;
         ++native_adreno_metal_diag.calls;
         native_adreno_metal_diag.last_selector=method;
         native_adreno_metal_diag.last_status=uint32_t(status);
         IOLockUnlock(g.lock);
+        if(status && __atomic_fetch_add(&gLogErrors,1,__ATOMIC_RELAXED)<8) {
+            IOLog("NativeAdrenoMetal: err process=%s m=%u status=%08x addr=%llx bytes=%llu\n",
+                name_,method,uint32_t(status),(unsigned long long)request.address,(unsigned long long)request.bytes);
+        }
         if(!status)memcpy(output,&reply,sizeof(reply));
         return status;
     }
@@ -1552,13 +1186,13 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
         copied.structureInputDescriptor=nullptr;
         arguments=&copied;
     }
-    /* One entry per ABI method; sizes are the exact wire records. */
+    /* One entry per ABI v2 method (selectors 1..21); sizes match UniXNU/drivers/Adreno740/NativeAdrenoABI.h. */
     static const IOExternalMethodDispatch table[]={
         {&action,0,0,0,sizeof(NativeAdrenoAbiParams)},
         {&action,0,sizeof(NativeAdrenoAbiBoAlloc),0,sizeof(NativeAdrenoAbiBoAllocReply)},
         {&action,0,sizeof(NativeAdrenoAbiBoMap),0,sizeof(NativeAdrenoAbiBoMapReply)},
         {&action,0,sizeof(NativeAdrenoAbiBoFree),0,0},
-        {&action,0,sizeof(NativeAdrenoAbiSubmit),0,sizeof(NativeAdrenoAbiSubmitReply)},
+        {&action,0,kIOUCVariableStructureSize,0,sizeof(NativeAdrenoAbiSubmitReply)},
         {&action,0,sizeof(NativeAdrenoAbiWaitFence),0,0},
         {&action,0,0,0,sizeof(NativeAdrenoAbiTimestamp)},
         {&action,0,0,0,sizeof(NativeAdrenoAbiStatus)},
@@ -1570,22 +1204,11 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
         {&action,0,sizeof(NativeAdrenoAbiBoCpuUnmap),0,0},
         {&action,0,0,0,sizeof(NativeAdrenoAbiDeviceInfo)},
         {&action,0,sizeof(NativeAdrenoAbiBoImport),0,sizeof(NativeAdrenoAbiBoAllocReply)},
-        {&action,0,sizeof(NativeAdrenoAbiBoProfile),0,0},
-        {&action,0,sizeof(NativeAdrenoAbiBoCpuMapV2),0,sizeof(NativeAdrenoAbiBoCpuMapV2Reply)},
-        {&action,0,sizeof(NativeAdrenoAbiBoCpuUnmapV2),0,0},
-        {&action,0,0,0,sizeof(NativeAdrenoAbiSubmitCaps)},
-        {&action,0,kIOUCVariableStructureSize,0,sizeof(NativeAdrenoAbiSubmitV2Reply)},
-        {&action,0,0,0,sizeof(NativeAdrenoAbiResourceBudget)},
-        {&action,0,0,0,sizeof(NativeAdrenoAbiAsyncCaps)},
-        {&action,0,sizeof(NativeAdrenoAbiSyncCreate),0,sizeof(NativeAdrenoAbiSyncHandle)},
-        {&action,0,sizeof(NativeAdrenoAbiSyncHandle),0,0},
-        {&action,0,sizeof(NativeAdrenoAbiSyncPoint),0,0},
-        {&action,0,sizeof(NativeAdrenoAbiSyncHandle),0,sizeof(NativeAdrenoAbiSyncValue)},
-        {&action,0,sizeof(NativeAdrenoAbiSyncWait),0,0},
-        {&action,0,kIOUCVariableStructureSize,0,sizeof(NativeAdrenoAbiAsyncReply)},
-        {&action,0,sizeof(NativeAdrenoAbiCompletionWait),0,0},
-        {&action,0,sizeof(NativeAdrenoAbiCapacityWait),0,0},
-        {&action,0,sizeof(NativeAdrenoAbiBoWait),0,0}};
+        {&action,0,sizeof(NativeAdrenoAbiPriority),0,0},
+        {&action,0,sizeof(NativeAdrenoAbiNote),0,0},
+        {&action,0,sizeof(NativeAdrenoAbiSubmitManifest),0,sizeof(NativeAdrenoAbiSubmitReply)},
+        {&action,0,sizeof(NativeAdrenoAbiSurfaceGenQuery),0,sizeof(NativeAdrenoAbiSurfaceGenReply)},
+        {&action,0,kIOUCVariableStructureSize,0,sizeof(NativeAdrenoAbiSubmitReply)}};
     __atomic_fetch_add(&native_adreno_metal_diag.ext_entries,1,__ATOMIC_RELAXED);
     if(selector<256) {
         __atomic_fetch_or(&native_adreno_metal_diag.sel_bits[selector>>5],1u<<(selector&31),__ATOMIC_RELAXED);
@@ -1654,21 +1277,56 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
             static char *line=native_adreno_metal_diag.report2;
             static_assert(sizeof(native_adreno_metal_diag.report)==sizeof(native_adreno_metal_diag.report2),"stream lines");
             if(value==0x7fff || value==0x7ffe) {
+                flushStreamLogNow();
                 line=value==0x7fff?native_adreno_metal_diag.report2:native_adreno_metal_diag.report;
                 /* A line from a process other than the render server goes to that process's own row (native_adreno_client_text): the render server
                  * rewrites report2 every ten seconds, so the reason another process's device failed would be gone from it. */
                 char who[20]={};
                 proc_selfname(who,sizeof who);
-                if(value==0x7fff && strncmp(who,"backboardd",sizeof who)) {
+                if(value==0x7fff && strncmp(who,kRenderServer,sizeof who)) {
                     for(auto &entry:native_adreno_client_text) {
                         if(!entry.name[0]) strlcpy(entry.name,who,sizeof entry.name);
                         if(!strncmp(entry.name,who,sizeof entry.name)) {line=entry.text;break;}
                     }
                 }
                 memset(line,0,sizeof(native_adreno_metal_diag.report2));length=0;
+                if(gStreamLock) {
+                    IOLockLock(gStreamLock);
+                    strlcpy(gStreamWho,who,sizeof(gStreamWho));
+                    memset(gStreamText,0,sizeof(gStreamText));
+                    gStreamKind=value;
+                    gStreamLen=0;
+                    gStreamDirty=false;
+                    IOLockUnlock(gStreamLock);
+                }
+            } else if(value<0x7100 && length<sizeof(native_adreno_metal_diag.report2)-1) {
+                const char ch=char(value&0xff);
+                line[length++]=ch;line[length]=0;
+                bool full=false;
+                if(gStreamLock) {
+                    IOLockLock(gStreamLock);
+                    if(gStreamLen<sizeof(gStreamText)-1) {
+                        gStreamText[gStreamLen++]=ch;
+                        gStreamText[gStreamLen]=0;
+                        gStreamDirty=true;
+                    }
+                    full=(gStreamLen>=sizeof(gStreamText)-1);
+                    IOLockUnlock(gStreamLock);
+                }
+                if(full) {
+                    flushStreamLogNow();
+                } else if(g.streamFlushCall) {
+                    uint64_t deadline=0;
+                    clock_interval_to_deadline(50,kMillisecondScale,&deadline);
+                    thread_call_enter_delayed(g.streamFlushCall,deadline);
+                }
             }
-            else if(value<0x7100 && length<sizeof(native_adreno_metal_diag.report2)-1) {line[length++]=char(value&0xff);line[length]=0;}
             return kIOReturnUnsupported;
+        }
+        if((value&0xff00)==0x6800 && __atomic_fetch_add(&gLogMarks,1,__ATOMIC_RELAXED)<48) {
+            char who[20]={};
+            proc_selfname(who,sizeof who);
+            IOLog("NativeAdrenoMetal: marker process=%s value=%04x\n",who,value);
         }
         native_adreno_metal_diag.marks[slot]=value;
         native_adreno_metal_diag.marks_total=native_adreno_metal_diag.marks_total+1;
@@ -1726,6 +1384,12 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
     if(type==NativeAdrenoHandoffOpenType) {
         connection->setHandoffOnly();
         *handler=connection;
+        if(__atomic_fetch_add(&gLogOpens,1,__ATOMIC_RELAXED)<32) {
+            char who[20]={};
+            proc_selfname(who,sizeof who);
+            IOLog("NativeAdrenoMetal: open_ok process=%s type=%08x handoff=1 macf=%u res=%u\n",
+                who,uint32_t(type),macf,resolver);
+        }
         return kIOReturnSuccess;
     }
     /* Only the Adreno plugin's open (type NativeAdrenoPluginOpenType) is served. The original IOGPU library opens the accelerator with type 1
@@ -1734,6 +1398,12 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
         connection->release();
         native_adreno_metal_diag.foreign_opens=native_adreno_metal_diag.foreign_opens+1;
         native_adreno_metal_diag.foreign_type=type;
+        if(__atomic_fetch_add(&gLogRefusals,1,__ATOMIC_RELAXED)<32) {
+            char who[20]={};
+            proc_selfname(who,sizeof who);
+            IOLog("NativeAdrenoMetal: open_refused process=%s type=%08x status=%08x foreign=1 macf=%u res=%u\n",
+                who,uint32_t(type),uint32_t(kIOReturnUnsupported),macf,resolver);
+        }
         return kIOReturnUnsupported;
     }
     /* The diagnostic follows the kernel's process and signed-entitlement
@@ -1793,9 +1463,17 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
             record->last_refusal=uint32_t(refusal);
         }
         IOLockUnlock(g.lock);
+        if(__atomic_fetch_add(&gLogRefusals,1,__ATOMIC_RELAXED)<32) {
+            IOLog("NativeAdrenoMetal: open_refused process=%s type=%08x status=%08x macf=%u res=%u\n",
+                opener,uint32_t(type),uint32_t(refusal),macf,resolver);
+        }
         return refusal;
     }
     native_adreno_metal_diag.opens=native_adreno_metal_diag.opens+1;
+    if(__atomic_fetch_add(&gLogOpens,1,__ATOMIC_RELAXED)<32) {
+        IOLog("NativeAdrenoMetal: open_ok process=%s type=%08x slot=%u macf=%u res=%u granted=%u\n",
+            opener,uint32_t(type),connection->slot(),macf,resolver,unsigned(granted));
+    }
     *handler=connection;
     return kIOReturnSuccess;
 }
@@ -1806,10 +1484,14 @@ extern "C" void native_adreno_note_property_read(const char *key)
         native_adreno_metal_diag.name_reads=native_adreno_metal_diag.name_reads+1;
         char name[20]={};
         proc_selfname(name,sizeof name);
+        bool first=false;
         /* Unlocked: the discovery runs at process start, a lost count is harmless and a row is claimed by its first byte. */
         for(auto &asker:native_adreno_metal_askers) {
-            if(!asker.name[0]) {strlcpy(asker.name,name,sizeof asker.name);asker.reads=1;break;}
+            if(!asker.name[0]) {strlcpy(asker.name,name,sizeof asker.name);asker.reads=1;first=true;break;}
             if(!strncmp(asker.name,name,sizeof asker.name)) {asker.reads=asker.reads+1;break;}
+        }
+        if(first) {
+            IOLog("NativeAdrenoMetal: plugin_read process=%s\n",name);
         }
     }
     shiftName(native_adreno_metal_diag.reader);
@@ -1837,10 +1519,16 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     if(g.published || !vm || !submit || !ring || !clock || !clock->now_us)return kIOReturnBadArgument;
     g.lock=IOLockAlloc();
     g.export_lock=IOLockAlloc();
+    gStreamLock=IOLockAlloc();
     g.completionCall=thread_call_allocate(completionWorker,nullptr);
+    g.streamFlushCall=thread_call_allocate(streamFlushWorker,nullptr);
     NativeAdrenoGpuPublished *service=new NativeAdrenoGpuPublished;
-    if(!g.lock || !g.export_lock || !g.completionCall || !service || !service->init() || !service->attach(IOService::getPlatform())) {
+    if(!g.lock || !g.export_lock || !gStreamLock || !g.completionCall || !g.streamFlushCall || !service || !service->init() || !service->attach(IOService::getPlatform())) {
         if(service)service->release();
+        if(gStreamLock) {
+            IOLockFree(gStreamLock);
+            gStreamLock=nullptr;
+        }
         if(g.export_lock) {
             IOLockFree(g.export_lock);
             g.export_lock=nullptr;
@@ -1852,6 +1540,10 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
         if(g.completionCall) {
             thread_call_free(g.completionCall);
             g.completionCall=nullptr;
+        }
+        if(g.streamFlushCall) {
+            thread_call_free(g.streamFlushCall);
+            g.streamFlushCall=nullptr;
         }
         return kIOReturnNoMemory;
     }
@@ -1881,7 +1573,7 @@ extern "C" uint32_t native_adreno_publish_stats(uint32_t *closed)
 }
 
 extern "C" {
-extern volatile uint32_t native_adreno_method_stats[20][4];
+extern volatile uint32_t native_adreno_method_stats[22][4];
 extern volatile uint32_t native_adreno_client_stats[5][6];
 extern volatile uint32_t native_adreno_pool_stats[8];
 extern volatile uint32_t native_adreno_import_stage;
@@ -1971,7 +1663,7 @@ extern "C" void native_adreno_metal_dump_stats(void)
     IOLog("NativeAdrenoMetal: import_stage=%u fail_pa=%llx fail_offset=%llx waits=%llu total_us=%llu pauses=%llu longest_us=%llu\n",
         native_adreno_import_stage,native_adreno_import_fail_pa,native_adreno_import_fail_offset,
         native_adreno_wait_outer[0],native_adreno_wait_outer[1],native_adreno_wait_outer[2],native_adreno_wait_outer[3]);
-    for(unsigned method=0;method<20;++method) {
+    for(unsigned method=0;method<22;++method) {
         const volatile uint32_t *counts=native_adreno_method_stats[method];
         if(counts[0]) {
             IOLog("NativeAdrenoMetal: method=%u calls=%u failures=%u status=%08x total_us=%u\n",
@@ -1998,8 +1690,6 @@ extern "C" void native_adreno_metal_dump_stats(void)
         const NativeAdrenoSubmitStats submit=g.submit->stats();
         static NativeAdrenoSchedulerSample scheduled[256];
         g.submit->scheduler()->copySamples(scheduled);
-        NativeAdrenoAbiResourceBudget budgets[NativeAdrenoMaxClients];
-        memcpy(budgets,resourceBudgets,sizeof(budgets));
         const size_t mappingCapacity=g.vm->objectCapacity(),mappingReserved=g.vm->reservedObjects();
         const uint64_t mappingGeneration=g.vm->budgetGeneration();
         const size_t objects=g.vm->objectCount(),spans=g.vm->spanCount(),jobs=g.submit->outstanding();
@@ -2011,14 +1701,6 @@ extern "C" void native_adreno_metal_dump_stats(void)
 
         IOLog("NativeAdrenoMetal: mapping_budget capacity=%zu used=%zu reserved=%zu generation=%llu\n",
             mappingCapacity,objects,mappingReserved,mappingGeneration);
-        for(unsigned at=0;at<NativeAdrenoMaxClients;++at) {
-            const auto &budget=budgets[at];
-            if(budget.version) {
-                IOLog("NativeAdrenoMetal: mapping_client slot=%u used=%u target=%u active=%u reason=%u status=%08x handle=%llx iova=%llx\n",
-                    at,budget.connection_used,budget.connection_target,budget.active_connections,
-                    budget.last_failure_reason,budget.last_failure_status,budget.last_failure_handle,budget.last_failure_iova);
-            }
-        }
 
         for(unsigned row=0;row<2;++row) {
             const uint64_t *phase=vmPhases[row];

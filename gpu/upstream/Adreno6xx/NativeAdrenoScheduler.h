@@ -7,6 +7,20 @@
 class IOMemoryDescriptor;
 struct NativeAdrenoSurfaceBacking;
 
+/* Internal scheduler timeline-sync records (not exposed on the ABI v2 wire). */
+struct NativeAdrenoAbiSyncCreate {
+    uint64_t initial_value;
+    uint32_t flags,reserved;
+};
+struct NativeAdrenoAbiSyncPoint {
+    uint64_t handle,value;
+};
+struct NativeAdrenoAbiSyncWait {
+    uint32_t version,count,flags,reserved;
+    uint64_t timeout_ns,epoch;
+    NativeAdrenoAbiSyncPoint points[NativeAdrenoAsyncMaxWaits];
+};
+
 struct NativeAdrenoSchedulerSample {
     uint64_t completion=0,acceptedUs=0,issuedUs=0,completedUs=0;
     uint64_t aliasQueries=0,aliasHits=0;

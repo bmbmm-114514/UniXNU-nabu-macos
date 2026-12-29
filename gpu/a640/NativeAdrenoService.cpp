@@ -82,7 +82,7 @@ extern volatile uint32_t native_adreno_metal_rows_seq;
 extern volatile uint64_t native_adreno_import_diag[10];
 extern volatile uint32_t native_adreno_import_stage;
 extern volatile uint64_t native_adreno_import_fail_pa,native_adreno_import_fail_offset;
-extern volatile uint32_t native_adreno_method_stats[20][4];
+extern volatile uint32_t native_adreno_method_stats[22][4];
 #if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
 extern void (*nabu_log_probe_poll)(void);
 extern void (*nabu_log_probe_process_snapshot)(uint32_t *);
@@ -318,9 +318,8 @@ public:
                     index,20,open.name,open.type,open.macf,open.res,open.attach,open.foreign);
             }
         }
-        /* These upstream counters cover methods 1..19 only. Newer selectors
-         * remain visible in the latest selector/status and raw fence fields. */
-        for(unsigned method=1;method<20;++method) {
+        /* Covers ABI v2 methods 1..21. */
+        for(unsigned method=1;method<22;++method) {
             const volatile uint32_t *counts=native_adreno_method_stats[method];
             const uint32_t calls=counts[0],failures=counts[1],status=counts[2];
             if(calls) {
