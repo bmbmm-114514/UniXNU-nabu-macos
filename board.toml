@@ -177,6 +177,7 @@ archives = [
   "device:scripts/build-nabu-macos27-storage.py",
   "component:AppleKeyStoreState",
   "device:scripts/build-nabu-legacy-display-27.py --pagesize 4096",
+  "device:scripts/build-nabu-macos27-ethernet.py",
   "device:scripts/build-nabu-macos27-adreno.py",
 ]
 
@@ -214,9 +215,11 @@ size_mib = 256
 root_policies = "{tree}/build/nabu-source-storage/root-policies.bin"
 loader = "payload"
 title = "Nabu macOS 27.3 (GOP + Touch + SM8150 UFS)"
-# Keep QuartzCore in 8-bit BGRA instead of 'RGhA' 16-bit float while vmm-present=1 is set.
+# Keep QuartzCore in 8-bit BGRA instead of 'RGhA' 16-bit float while vmm-present=1 is set,
+# and clear virtualized bit 0x1000 in IOMFBDisplay::clone_update.
 text_fixups = [
   "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
+  "dyld_shared_cache_arm64e.03,5dfde50,c332082a,e303162a",
 ]
 kernel_args = [
   "-v", "serial=3", "debug=0x14e", "cpus=8", "smp=1",
@@ -228,8 +231,9 @@ kernel_args = [
   "offline-legacy-unit-scale=2", "offline-legacy-pm=1",
   "offline-legacy-validate=1", "offline-legacy-transfer=1",
   "offline-legacy-cpu-present=1", "offline-legacy-phase=4",
-  "offline-key-events=1", "aks=1", "aks-sls=3", "acm_fastsim=1", "fb-bgra=1",
+  "offline-key-events=1", "aks=1", "aks-sls=3", "acm_fastsim=1", "fb-bgra=1", "fb-half=2",
   "apfs-boot-shim=1", "no-lc=1", "cs-lazy=1",
+  "ethernet=1", "ca-triple-buffer=1", "ci-mps=0",
   "nabu-touch=1",
   "nabu-gpu=1", "native-adreno-metal=1", "gpu-addon=1", "vc-text=1", "exit-trace=1",
   "armcpu-self-ipi=1", "armcpu-edge=1", "timebase-hz=19200000",
