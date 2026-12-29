@@ -135,8 +135,8 @@ IOReturn NativeAdrenoVm::enableCachedCoherentImports(uint32_t chip_id)
         return kIOReturnNotReady;
     }
     /* A642L, and the A640 of nabu: mainline msm gives 0x06040001 ADRENO_QUIRK_HAS_CACHED_COHERENT
-     * (a6xx_catalog.c) and the stock SM8150 KGSL gives A640 ADRENO_IOCOHERENT, whose cached imports
-     * map with IOMMU_CACHE (kgsl_iommu.c). Owned BOs keep their Normal-NC policy (NabuGpuMemoryPolicy.h). */
+     * (a6xx_catalog.c) and stock SM8150 KGSL gives A640 ADRENO_IOCOHERENT, mapping coherent BOs
+     * with IOMMU_CACHE (MAIR byte 1 = 0xff Normal WB-RWA, SH=3 Inner Shareable). */
     if(chip_id!=0x06030500 && chip_id!=0x06040001) {
         return kIOReturnUnsupported;
     }
@@ -171,9 +171,10 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
         writeback>2 || (shareability!=2 && shareability!=3))return kIOReturnBadArgument;
     const bool firmware=memory->cpuCacheMode()==NativeAdrenoCpuCacheMode::FirmwareUncached;
     if(firmware && (!memory->imported() || memory->spanCount()!=1 || memory->readOnly() ||
-        permissions!=(ArmSmmu4KRead|ArmSmmu4KWrite) || writeback!=0 ||
+        permissions!=(ArmSmmu4KRead|ArmSmmu4KWrite) || writeback!=0 || shareability!=2 ||
         memory->spans()[0].writeback!=0)) return kIOReturnUnsupported;
-    if(memory->cpuCacheMode()==NativeAdrenoCpuCacheMode::Unknown || shareability!=2 ||
+    if(memory->cpuCacheMode()==NativeAdrenoCpuCacheMode::Unknown ||
+        (shareability==3 && (!cached_coherent_imports_ || !memory->cpuCacheCoherent())) ||
         (memory->cpuCacheMode()!=NativeAdrenoCpuCacheMode::NormalUncached && !firmware && !cached_coherent_imports_)) {
         return kIOReturnUnsupported;
     }

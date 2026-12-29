@@ -235,7 +235,7 @@ kernel_args = [
   "apfs-boot-shim=1", "no-lc=1", "cs-lazy=1",
   "ethernet=1", "ca-triple-buffer=1", "ci-mps=0",
   "nabu-touch=1",
-  "nabu-gpu=1", "native-adreno-metal=1", "gpu-addon=1", "vc-text=1", "exit-trace=1",
+  "nabu-gpu=1", "native-adreno-metal=1", "gpu-addon=1", "gpu-owned-coherent=1", "vc-text=1", "exit-trace=1",
   "armcpu-self-ipi=1", "armcpu-edge=1", "timebase-hz=19200000",
 ]
 

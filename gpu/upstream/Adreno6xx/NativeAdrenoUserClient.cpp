@@ -2,6 +2,7 @@
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoScheduler.h"
 #include <IOKit/IOLib.h>
+#include <pexpert/pexpert.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -27,7 +28,16 @@ static_assert(offsetof(NativeAdrenoAbiSubmitManifestFlexHdr, manifest_seq) == 40
 
 extern "C" volatile uint32_t native_adreno_trace_stage;
 /* The board diagnostic ABI retains its inactive WC control field. */
-extern "C" {volatile uint32_t native_adreno_wc_enabled;}
+extern "C" {volatile uint32_t native_adreno_wc_enabled;volatile uint32_t native_adreno_owned_coherent=~0u;}
+bool NativeAdrenoUserClient::ownedCoherent() const
+{
+    if(native_adreno_owned_coherent==~0u) {
+        uint32_t on=0;
+        PE_parse_boot_argn("gpu-owned-coherent",&on,sizeof(on));
+        native_adreno_owned_coherent=on==1?1u:0u;
+    }
+    return native_adreno_owned_coherent!=0 && vm_ && vm_->cachedCoherentImports();
+}
 /* BoImport record: [0] calls, [1] refused, [2..5] last refusal (status, stage, bytes, address), [6..9] first refusal. Stages 1..3 are this file's
  * checks, 10..19 NativeAdrenoMemory::importTask's. */
 extern "C" {volatile uint64_t native_adreno_import_diag[10];}
@@ -281,9 +291,12 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
     if(!open_)return kIOReturnNotReady;
     params->abi_version=NativeAdrenoAbiVersion;
     params->input_bits=input_bits_;params->output_bits=output_bits_;
-    /* A640 keeps owned BOs write-combined (Normal-NC) so NativeAdrenoParamsOwnedCoherent stays clear;
-     * Turnip maps owned BOs with kIOMapWriteCombineCache and cached imports use A640 SMMU IOMMU_CACHE. */
+    /* When gpu-owned-coherent=1 is set and the VM authorizes cached coherence,
+     * owned BOs use CPU kIOMapCopybackCache and SMMU WB-IS (NormalWriteBack +
+     * InnerShareable) and advertise NativeAdrenoParamsOwnedCoherent (0x2).
+     * Otherwise owned BOs stay write-combined (Normal-NC). */
     params->flags=NativeAdrenoParamsHostImport|
+        (ownedCoherent()?NativeAdrenoParamsOwnedCoherent:0u)|
         NativeAdrenoParamsSubmitManifest|
         NativeAdrenoParamsSubmitManifestSeed|
         NativeAdrenoParamsSubmitManifestFlex|
@@ -325,9 +338,12 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
     Entry *entry=takeEntry();
     if(!entry)return kIOReturnNoResources;
     /* The GPU VM maps scattered pages into the caller's contiguous IOVA range.
-     * Physical contiguity is requested only when the ABI caller requires it. */
+     * Physical contiguity is requested only when the ABI caller requires it.
+     * Under gpu-owned-coherent=1, owned BOs allocate CPU-cacheable (kIOMapCopybackCache)
+     * storage matching their SMMU WB-IS mapping; otherwise Normal-NC (WC). */
+    const bool write_combined=!ownedCoherent();
     IOReturn status=entry->memory.allocate(static_cast<size_t>(request->bytes),output_bits_,
-        request->contiguous!=0,static_cast<size_t>(request->bytes),true,true);
+        request->contiguous!=0,static_cast<size_t>(request->bytes),true,true,write_combined);
     if(status) {
         /* A failed allocation can leave quarantine behind; never reuse it. */
         if(entry->memory.release()!=kIOReturnSuccess) {
@@ -409,12 +425,16 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
             return kIOReturnUnsupported;
         }
     }
-    /* The platform and backing choose coherence. KGSL's A640 IOMMU_CACHE
-     * mapping uses Normal WB/WA and Outer Shareable for cached imports. */
+    /* The platform and backing choose coherence. Cached imports map WB/WA;
+     * owned BOs under gpu-owned-coherent=1 map Normal WB + Inner Shareable (SH=3)
+     * to match their CPU kIOMapCopybackCache view and Adreno740's IO-coherent ABI. */
     const bool coherent=vm_->cachedCoherentImports() && entry->memory.cpuCacheCoherent();
     if(request->writeback && !coherent) {
         return kIOReturnUnsupported;
     }
+    const bool owned_coherent_map=!entry->memory.imported() && ownedCoherent();
+    const unsigned map_writeback=owned_coherent_map?1u:(request->writeback?1u:0u);
+    const unsigned map_shareability=owned_coherent_map?3u:request->shareability;
     NativeAdrenoScheduler *scheduler=submit_->scheduler();
     const IOReturn completed=scheduler?scheduler->advance():submit_->retireCompleted();
     if(completed) {
@@ -422,7 +442,7 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
     }
     const uint64_t mapBegan=native_adreno_vm_now_us?native_adreno_vm_now_us():0;
     const IOReturn status=vm_->map(&entry->memory,0,request->iova,permissions,
-        0u,2u,&handle);
+        map_writeback,map_shareability,&handle);
     if(mapBegan && native_adreno_vm_now_us) {
         const uint64_t mapEnded=native_adreno_vm_now_us();
         const uint64_t pages=(entry->memory.bytes()+4095)/4096;

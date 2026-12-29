@@ -104,6 +104,7 @@ public:
     /* The IOKit wrapper checks this before removing views named by a token. */
     bool hasMappingLease(uint64_t handle,uint32_t token) const;
     IOReturn query(NativeAdrenoAbiParams *);
+    bool ownedCoherent() const;
     IOReturn allocBo(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *);
     IOReturn allocBoInner(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *);
     IOReturn mapBo(const NativeAdrenoAbiBoMap *,NativeAdrenoAbiBoMapReply *);

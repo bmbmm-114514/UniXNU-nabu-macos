@@ -612,6 +612,7 @@ IOReturn NativeAdrenoMemory::allocate(size_t bytes,unsigned bits,bool contiguous
     {
         MemoryStageTime elapsed(MemoryZero,bytes);
         bzero(storage_.mapping,bytes);
+        __asm__ volatile("dsb st" ::: "memory");
     }
     native_adreno_pool_stats[5]=native_adreno_pool_stats[5]+1;
     native_adreno_pool_stats[6]=native_adreno_pool_stats[6]+(uint32_t)storage_.span_count;

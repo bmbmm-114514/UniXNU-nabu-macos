@@ -216,10 +216,10 @@ uint32_t boProfileDumpBusy=0;
 uint32_t gLogOpens=0,gLogRefusals=0,gLogMarks=0,gLogStreams=0;
 uint32_t gLogQueries=0,gLogDevInfos=0,gLogSubmits=0,gLogErrors=0;
 
-/* Debounced 0x7fff / 0x7ffe streamed text buffer for IOLog visibility. */
+/* Debounced 0x7fff / 0x7ffe streamed text buffer for IOLog visibility (256 B so full refusal/contract lines never truncate). */
 IOLock *gStreamLock=nullptr;
 char gStreamWho[20]{};
-char gStreamText[64]{};
+char gStreamText[256]{};
 uint32_t gStreamKind=0;
 uint32_t gStreamLen=0;
 bool gStreamDirty=false;
@@ -229,7 +229,7 @@ void flushStreamLogNow()
     if(!gStreamLock) {
         return;
     }
-    char who[20]{},text[64]{};
+    char who[20]{},text[256]{};
     uint32_t kind=0;
     bool emit=false;
     IOLockLock(gStreamLock);
@@ -804,7 +804,9 @@ IOReturn AGXDeviceUserClient::legacyMemoryForType(UInt32 type,IOOptionBits *opti
     if(!views_)views_=IONewZero(View,MaxViews);
     if(!views_) {IOLockUnlock(g.lock);return kIOReturnNoMemory;}
     for(size_t i=0;i<MaxViews;++i)if(views_[i].descriptor && views_[i].token==type) {
-        views_[i].descriptor->retain();*memory=views_[i].descriptor;*options=kIOMapAnywhere;
+        NativeAdrenoMemory *cachedBacking=live_?core_->memoryForToken(type):nullptr;
+        views_[i].descriptor->retain();*memory=views_[i].descriptor;
+        *options=kIOMapAnywhere|((cachedBacking && cachedBacking->writeCombined())?kIOMapWriteCombineCache:kIOMapCopybackCache);
         native_adreno_view_diag[2]=native_adreno_view_diag[2]+1;
         IOLockUnlock(g.lock);
         return kIOReturnSuccess;
@@ -1299,23 +1301,27 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
                     gStreamDirty=false;
                     IOLockUnlock(gStreamLock);
                 }
-            } else if(value<0x7100 && length<sizeof(native_adreno_metal_diag.report2)-1) {
+            } else if(value<0x7100) {
                 const char ch=char(value&0xff);
-                line[length++]=ch;line[length]=0;
+                if(length<sizeof(native_adreno_metal_diag.report2)-1) {
+                    line[length++]=ch;line[length]=0;
+                }
                 bool full=false;
+                bool appended=false;
                 if(gStreamLock) {
                     IOLockLock(gStreamLock);
                     if(gStreamLen<sizeof(gStreamText)-1) {
                         gStreamText[gStreamLen++]=ch;
                         gStreamText[gStreamLen]=0;
                         gStreamDirty=true;
+                        appended=true;
                     }
                     full=(gStreamLen>=sizeof(gStreamText)-1);
                     IOLockUnlock(gStreamLock);
                 }
-                if(full) {
+                if(full && appended) {
                     flushStreamLogNow();
-                } else if(g.streamFlushCall) {
+                } else if(appended && g.streamFlushCall) {
                     uint64_t deadline=0;
                     clock_interval_to_deadline(50,kMillisecondScale,&deadline);
                     thread_call_enter_delayed(g.streamFlushCall,deadline);
