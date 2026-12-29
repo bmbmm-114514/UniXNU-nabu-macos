@@ -96,15 +96,16 @@ static inline bool platformPowerTree() {
 // SM8150 Hardware Constants
 // ---------------------------------------------------------------------------
 constexpr uint64_t kGccBase = 0x00100000ull;
-constexpr uint64_t kGccSize = 0x00020000ull;
+constexpr uint64_t kGccSize = 0x00090000ull;
 constexpr uint32_t kGdscUsb30Prim = 0x0f004u;
 constexpr uint32_t kGccQusb2PhyPrimBcr = 0x12000u;
-constexpr uint32_t kGccBranchClks[5] = {
+constexpr uint32_t kGccBranchClks[6] = {
     0x0f010u,  // GCC_USB30_PRIM_MASTER_CBCR
     0x0f014u,  // GCC_USB30_PRIM_SLEEP_CBCR
     0x0f018u,  // GCC_USB30_PRIM_MOCK_UTMI_CBCR
     0x0f078u,  // GCC_CFG_NOC_USB3_PRIM_AXI_CBCR
     0x0f07cu,  // GCC_AGGRE_USB3_PRIM_AXI_CBCR
+    0x8c028u,  // GCC_USB3_SEC_CLKREF_CBCR (usb_1 xo refclk in sm8150.dtsi)
 };
 
 constexpr uint32_t kUsbSid = 0x140u;
@@ -129,11 +130,14 @@ constexpr uint64_t kSpmiCnfgSize = 0x00026000ull;
 constexpr uint64_t kSpmiObsBase = 0x0e600000ull;
 constexpr uint64_t kSpmiObsSize = 0x00100000ull;
 constexpr uint64_t kSpmiChnlsBase = 0x0c600000ull;
-constexpr uint16_t kOtgPpid = 0x211u;  // PM8150B USID 0x2, OTG peripheral 0x1100
+constexpr uint16_t kOtgPpid = 0x211u;   // PM8150B USID 0x2, OTG peripheral 0x1100
+constexpr uint16_t kTypecPpid = 0x215u; // PM8150B USID 0x2, TYPEC peripheral 0x1500
 
 // Persistent MMIO / DMA state for active xHCI controller
 MmioRegion gXhciRegs;
 MmioRegion gSmmuRegs;
+uint32_t gSmmuBank = 0;
+uint32_t gSmmuPages = 0;
 IOBufferMemoryDescriptor *gSmmuL1Table = nullptr;
 volatile bool gHostRoleActive = false;
 volatile uint64_t gXhciLastDbAbs = 0;
@@ -165,7 +169,7 @@ bool stage1GccClocks(MmioRegion &gcc) {
     }
 
     unsigned haltedMask = 0;
-    for (unsigned i = 0; i < 5; ++i) {
+    for (unsigned i = 0; i < 6; ++i) {
         const uint32_t off = kGccBranchClks[i];
         uint32_t val = rd32(gcc, off);
         if ((val & (1u << 31)) || !(val & 1u)) {
@@ -290,7 +294,7 @@ bool stage2SmmuIdentity() {
     bzero(l1, 4096);
     // 1 GiB block descriptors: OA = i<<30, AF=1 (bit 10), SH=3 Inner Shareable (bits 9:8),
     // AP[2:1]=01 RW unpriv/priv (bit 6), AttrIndx=0 (MAIR[0]=0xFF Normal WB-RWA), Block=0b01.
-    for (uint64_t i = 0; i < 16; ++i) {
+    for (uint64_t i = 0; i < 64; ++i) {
         l1[i] = (i << 30) | (1ull << 10) | (3ull << 8) | (1ull << 6) | 1ull;
     }
     for (uintptr_t at = reinterpret_cast<uintptr_t>(l1);
@@ -339,8 +343,12 @@ bool stage2SmmuIdentity() {
     // S2CR: TYPE=0 (translate), SHCFG=0 (from transaction/CB), CBNDX=bank
     wr32(gSmmuRegs, nabu_usb::smmu::kS2crBase + 4u * slot, bank & 0xffu);
     wr32(gSmmuRegs, nabu_usb::smmu::kSmrBase + 4u * slot, nabu_usb::smmu::kSmrValid | kUsbSid);
+    wr32(gSmmuRegs, 0x0060u, 0u);  // TLBIALLNSNH (flush any stale ABL mapping for reused SMR)
     wr32(gSmmuRegs, 0x0070u, 0u);  // TLBGSYNC
     for (unsigned i = 0; i < 1000 && (rd32(gSmmuRegs, 0x0074u) & 1u); ++i) IODelay(10);
+
+    gSmmuBank = bank;
+    gSmmuPages = info.global_pages;
 
     const uint32_t rbSctlr = cb[kCbSctlr / 4];
     const uint32_t rbS2cr = rd32(gSmmuRegs, nabu_usb::smmu::kS2crBase + 4u * slot);
@@ -390,15 +398,17 @@ bool stage3PhyAndDwc3(const MmioRegion &gcc) {
     wrMask32(hsPhy, 0x94u, 1u << 1, 0u);                     // CFG0: UTMI_PHY_CMN_CTRL_OVERRIDE_EN=0
     IOSleep(2);
 
-    // QSCRATCH: select UTMI clock (HS-only) and clear device VBUS override
+    // QSCRATCH: select UTMI clock (HS-only) and clear device VBUS override (HS + SS)
     const uint32_t qGenCfg = kQscratchOff + 0x08u;
     const uint32_t qHsPhyCtrl = kQscratchOff + 0x10u;
+    const uint32_t qSsPhyCtrl = kQscratchOff + 0x30u;
     wrMask32(qscratch, qGenCfg, 1u << 8, 1u << 8);           // PIPE_UTMI_CLK_DIS=1
     IODelay(200);
     wrMask32(qscratch, qGenCfg, 0x9u, 0x9u);                 // PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW
     IODelay(200);
     wrMask32(qscratch, qGenCfg, 1u << 8, 0u);                // PIPE_UTMI_CLK_DIS=0
     IODelay(200);
+    wrMask32(qscratch, qSsPhyCtrl, 1u << 24, 0u);            // LANE0_PWR_PRESENT=0
     wrMask32(qscratch, qHsPhyCtrl, (1u << 28) | (1u << 20), 0u);
 
     // Verify DWC3 core responds
@@ -425,6 +435,21 @@ bool stage3PhyAndDwc3(const MmioRegion &gcc) {
     wr32(dwc3, 0xc200u, rd32(dwc3, 0xc200u) & ~((1u << 6) | (1u << 8)));   // clear SUSPHY | ENBLSLPM
     wr32(dwc3, 0xc2c0u, rd32(dwc3, 0xc2c0u) & ~((1u << 17) | (1u << 27))); // clear SUSPHY | UX_EXIT_PX
 
+    // DWC3 Host quirks (matching QcomDwc3.cpp applyDwc3HostQuirks + Linux dwc3/core.c):
+    // GUCTL1: L1_SUSPEND_THRLD (bit 8), PARKMODE_DISABLE_SS (bit 16), PARKMODE_DISABLE_HS (bit 17),
+    //         and EL_23 inter-packet gap (bits 23:21 = 1) on DWC_usb31 >= 1.70a.
+    uint32_t guctl1 = rd32(dwc3, 0xc11cu);
+    guctl1 |= (1u << 8) | (1u << 16) | (1u << 17);
+    const uint32_t dwcVer = rd32(dwc3, 0xc1a0u);
+    if ((gsnpsid >> 16) == 0x3331u && dwcVer >= 0x3137302au && dwcVer != 0xffffffffu) {
+        guctl1 = (guctl1 & ~(7u << 21)) | (1u << 21);
+    }
+    wr32(dwc3, 0xc11cu, guctl1);
+    // GUCTL: SPRSCTRLTRANSEN (bit 17) — required for reliable USB 2.0/1.1 EP0 control transfers
+    wr32(dwc3, 0xc12cu, rd32(dwc3, 0xc12cu) | (1u << 17));
+    // GFLADJ: 30 MHz frame length adjustment (0x20 + SDBND_SEL)
+    wr32(dwc3, 0xc630u, (rd32(dwc3, 0xc630u) & ~0x3fu) | 0x20u | (1u << 7));
+
     // Set PRTCAPDIR=1 (Host) and DSBLCLKGTNG=1
     uint32_t gctl = rd32(dwc3, 0xc110u);
     gctl = (gctl & ~(3u << 12)) | (1u << 12) | 1u;
@@ -434,7 +459,6 @@ bool stage3PhyAndDwc3(const MmioRegion &gcc) {
     // Wait for xHCI USBSTS.CNR (bit 11) to clear
     const uint32_t caplen = rd32(dwc3, 0x00u) & 0xffu;
     const uint32_t hcs1 = rd32(dwc3, 0x04u);
-    const uint32_t hcc1 = rd32(dwc3, 0x10u);
     uint32_t usbsts = 0xffffffffu;
     if (caplen >= 0x20u && caplen <= 0x100u && !(caplen & 3u)) {
         for (unsigned i = 0; i < 100; ++i) {
@@ -443,8 +467,8 @@ bool stage3PhyAndDwc3(const MmioRegion &gcc) {
             IOSleep(5);
         }
     }
-    IOLog("NabuUsb: stage3 DWC3 GSNPSID=0x%x CAPLEN=0x%x HCSPARAMS1=0x%x HCCPARAMS1=0x%x GCTL=0x%x USBSTS=0x%x\n",
-          gsnpsid, caplen, hcs1, hcc1, rd32(dwc3, 0xc110u), usbsts);
+    IOLog("NabuUsb: stage3 DWC3 GSNPSID=0x%x CAPLEN=0x%x HCSPARAMS1=0x%x GCTL=0x%x GUCTL1=0x%x GUCTL=0x%x U2PHY=0x%x USBSTS=0x%x\n",
+          gsnpsid, caplen, hcs1, rd32(dwc3, 0xc110u), rd32(dwc3, 0xc11cu), rd32(dwc3, 0xc12cu), rd32(dwc3, 0xc200u), usbsts);
 
     hsPhy.release();
     qscratch.release();
@@ -517,17 +541,22 @@ void stage4PmicOtgVbus() {
 
     int foundApid = -1;
     uint32_t foundOwner = 0xffu;
+    int typecApid = -1;
+    uint32_t typecOwner = 0xffu;
     for (uint32_t apid = 0; apid < apidCount; ++apid) {
         const uint32_t mapOff = 0x900u + 4u * apid;
         if (mapOff >= kSpmiCoreSize) break;
         const uint32_t regval = rd32(core, mapOff);
         if (!regval) continue;
         const uint16_t ppid = static_cast<uint16_t>((regval >> 8) & 0xfffu);
-        if (ppid != kOtgPpid) continue;
         const uint32_t owner = rd32(cnfg, 0x700u + 4u * apid) & 0x7u;
-        foundApid = static_cast<int>(apid);
-        foundOwner = owner;
-        if (owner == 0u) break;  // Prefer APPS EE 0 write-owned channel
+        if (ppid == kOtgPpid && (foundApid < 0 || owner == 0u)) {
+            foundApid = static_cast<int>(apid);
+            foundOwner = owner;
+        } else if (ppid == kTypecPpid && (typecApid < 0 || owner == 0u)) {
+            typecApid = static_cast<int>(apid);
+            typecOwner = owner;
+        }
     }
 
     if (foundApid < 0) {
@@ -549,6 +578,27 @@ void stage4PmicOtgVbus() {
         (void)spmiReadByteV5(obs, apid, 0x40u, otgAfter);
         IOLog("NabuUsb: stage4 PM8150B OTG VBUS apid=%u 0x1153:0x%02x->0x%02x(%u) 0x1140:0x%02x->0x%02x(%u)\n",
               apid, srcCfg, srcAfter, ok2 ? 1u : 0u, otgEn, otgAfter, ok4 ? 1u : 0u);
+    }
+    rwCh.release();
+
+    // Also configure PM8150B Type-C peripheral (0x1500, PPID 0x215) to EN_SRC_ONLY (Rp on CC1/CC2)
+    // so USB-C hubs/adapters/keyboards recognize Host/DFP after unplugging from host PC (fail-open).
+    if (typecApid >= 0) {
+        const uint16_t tapid = static_cast<uint16_t>(typecApid);
+        uint8_t miscBefore = 0, modeBefore = 0, modeAfter = 0;
+        (void)spmiReadByteV5(obs, tapid, 0x0bu, miscBefore);
+        (void)spmiReadByteV5(obs, tapid, 0x44u, modeBefore);
+        bool tok = false;
+        if (typecOwner == 0u &&
+            mapMmio(rwCh, kSpmiChnlsBase + 0x10000ull * static_cast<uint64_t>(tapid), 0x10000ull)) {
+            tok = spmiWriteByteV5(rwCh, 0x44u, 0x01u);  // TYPEC_DISABLE_CMD
+            IODelay(200);
+            tok = tok && spmiWriteByteV5(rwCh, 0x44u, 0x04u);  // EN_SRC_ONLY (Source Rp)
+            (void)spmiReadByteV5(obs, tapid, 0x44u, modeAfter);
+            rwCh.release();
+        }
+        IOLog("NabuUsb: stage4 PM8150B TYPEC apid=%u owner=%u 0x150b=0x%02x 0x1544:0x%02x->0x%02x(%u)\n",
+              tapid, typecOwner, miscBefore, modeBefore, modeAfter, tok ? 1u : 0u);
     }
 
     rwCh.release();
@@ -637,6 +687,8 @@ public:
         syncMask();
         return kIOReturnSuccess;
     }
+
+    bool isIrqEnabled() const { return enabled; }
 
     IOReturn disableInterrupt(int source) override {
         if (source != 0) return kIOReturnNoInterrupt;
@@ -774,6 +826,24 @@ public:
     }
 
     IOReturn ringDoorbell(uint32_t slot, uint32_t target) override {
+        if (slot != 0u && !platformPowerTree() && gXhciRegs.va) {
+            const uint32_t capLen = gXhciRegs.va[0] & 0xffu;
+            if (capLen >= 0x20u && capLen <= 0x100u && !(capLen & 3u)) {
+                volatile uint32_t *op = gXhciRegs.va + capLen / 4;
+                const uint32_t p1 = op[0x400 / 4];
+                const uint32_t p2 = op[0x410 / 4];
+                if (((p1 & 3u) == 3u) && (((p1 >> 5) & 0xfu) == 3u)) {
+                    op[0x400 / 4] = (p1 & 0x0e00c200u) | (1u << 16);
+                    barrier();
+                    IODelay(200);
+                }
+                if (((p2 & 3u) == 3u) && (((p2 >> 5) & 0xfu) == 3u)) {
+                    op[0x410 / 4] = (p2 & 0x0e00c200u) | (1u << 16);
+                    barrier();
+                    IODelay(200);
+                }
+            }
+        }
         __asm__ volatile("dmb oshst" ::: "memory");
         const IOReturn result = AppleUSBXHCI::ringDoorbell(slot, target);
         if (result == kIOReturnSuccess && gXhciRegs.va) {
@@ -903,6 +973,17 @@ static void walkHostTreePower(IOService *parent, unsigned depth) {
                     }
                 }
             }
+        } else if (hasPm && !svc->getProperty(kNabuPmForcedKey)) {
+            const unsigned long targetPs = svc->maxCapabilityForDomainState(kIOPMPowerOn);
+            if (targetPs > 0 && svc->getPowerState() < targetPs) {
+                svc->makeUsable();
+                (void)svc->changePowerStateTo(targetPs);
+                (void)svc->changePowerStateToPriv(targetPs);
+                (void)svc->powerStateWillChangeTo(kIOPMPowerOn, targetPs, svc);
+                (void)svc->setPowerState(targetPs, svc);
+                (void)svc->powerStateDidChangeTo(kIOPMPowerOn, targetPs, svc);
+            }
+            svc->setProperty(kNabuPmForcedKey, kOSBooleanTrue);
         }
         walkHostTreePower(svc, depth + 1u);
     }
@@ -1041,8 +1122,22 @@ void worker(void *, wait_result_t) {
     IOLog("NabuUsb: xhci started USBCMD=0x%x USBSTS=0x%x PORTSC0=0x%x PORTSC1=0x%x ps=%u irqs=%u\n",
           usbcmd, usbsts, portsc0, portsc1, static_cast<unsigned int>(gHostController->getPowerState()), gUsbIrqCount);
 
-    // Lightweight periodic host-tree power keepalive & device enumeration log
+    // Lightweight periodic host-tree power keepalive & bounded change-driven monitor (every 15s, <= 24 lines)
+    const uint32_t rtsOff = gXhciRegs.va[0x18 / 4] & ~0x1fu;
+    const volatile uint32_t *ir0 = (rtsOff >= 0x20u && rtsOff + 0x60u <= kXhciWindowSize)
+                                       ? (gXhciRegs.va + (rtsOff + 0x20u) / 4)
+                                       : nullptr;
+    const volatile uint32_t *ir1 = ir0 ? (ir0 + 0x20u / 4) : nullptr;
+    const volatile uint32_t *cb = gSmmuRegs.va
+                                      ? (gSmmuRegs.va + nabu_usb::smmu::context_offset(gSmmuPages, gSmmuBank) / 4)
+                                      : nullptr;
+
     uint32_t lastDevCount = 0;
+    uint32_t monTicks = 0;
+    uint32_t monLines = 0;
+    uint32_t prevCmd = 0xffffffffu, prevSts = 0xffffffffu;
+    uint32_t prevP0 = 0xffffffffu, prevP1 = 0xffffffffu;
+    uint32_t prevIrqs = 0xffffffffu, prevFsr = 0xffffffffu;
     for (;;) {
         IOSleep(500);
         if (!gHostController || gHostController->isInactive()) break;
@@ -1068,6 +1163,33 @@ void worker(void *, wait_result_t) {
             lastDevCount = count;
             IOLog("NabuUsb: devices=%u last=%04x:%04x PORTSC0=0x%x PORTSC1=0x%x irqs=%u sec=%u/%u\n",
                   count, lastVid, lastPid, op[0x400 / 4], op[0x410 / 4], gUsbIrqCount, gSecPolls, gSecProgress);
+        }
+        if (++monTicks >= 30u && monLines < 24u) {  // Every 15 seconds, bounded to 24 lines
+            monTicks = 0u;
+            const uint32_t curCmd = op[0];
+            const uint32_t curSts = op[1];
+            const uint32_t curP0 = op[0x400 / 4];
+            const uint32_t curP1 = op[0x410 / 4];
+            const uint32_t curIrqs = gUsbIrqCount;
+            const uint32_t curFsr = cb ? cb[kCbFsr / 4] : 0u;
+            const uint32_t curGfsr = gSmmuRegs.va ? gSmmuRegs.va[nabu_usb::smmu::kGfsr / 4] : 0u;
+            if (curCmd != prevCmd || curSts != prevSts || curP0 != prevP0 ||
+                curP1 != prevP1 || curIrqs != prevIrqs || curFsr != prevFsr) {
+                prevCmd = curCmd;
+                prevSts = curSts;
+                prevP0 = curP0;
+                prevP1 = curP1;
+                prevIrqs = curIrqs;
+                prevFsr = curFsr;
+                ++monLines;
+                const uint32_t iman0 = ir0 ? ir0[0] : 0u;
+                const uint32_t iman1 = ir1 ? ir1[0] : 0u;
+                const uint32_t irqEn = (gHostNub && gHostNub->isIrqEnabled()) ? 1u : 0u;
+                IOLog("NabuUsb: mon#%u cmd=0x%x sts=0x%x p0=0x%x p1=0x%x irqs=%u(en=%u) iman=%x/%x fsr=0x%x(g=0x%x) ps=%u dev=%u sec=%u/%u\n",
+                      monLines, curCmd, curSts, curP0, curP1, curIrqs, irqEn, iman0, iman1,
+                      curFsr, curGfsr, static_cast<unsigned int>(gHostController->getPowerState()),
+                      count, gSecPolls, gSecProgress);
+            }
         }
     }
     thread_terminate(current_thread());
