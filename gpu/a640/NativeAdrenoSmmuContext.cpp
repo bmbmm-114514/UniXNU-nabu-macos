@@ -26,8 +26,8 @@ IOReturn NativeAdrenoSmmuContext::prepare(NativeAdrenoMemory *tables,unsigned up
         .coherent_walk=0,
         .stall_on_fault=0,
         .continue_after_fault=unsigned(continueAfterFault),
-        .stream_shareability=ArmSmmu4KShareabilityNonShareable,
-        .bypass_shareability=ArmSmmu4KShareabilityNonShareable
+        .stream_shareability=ArmSmmu4KShareabilityFromTransaction,
+        .bypass_shareability=ArmSmmu4KShareabilityFromTransaction
     };
     tables_=tables;bank_=bank;poll_budget_=poll_budget;prepared_=true;
     return kIOReturnSuccess;

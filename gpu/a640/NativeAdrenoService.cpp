@@ -802,7 +802,7 @@ IOReturn A640State::reserveSmmuResources()
             smmuIo_.read32(smmuIo_.cookie,0xc00+4*slot,&before))return kIOReturnIOError;
         const bool valid=extended?bool(before&(1u<<10)):bool(smr&(1u<<31));
         if(valid || ((before>>16)&3)!=2)return kIOReturnBusy;
-        const uint32_t faultRoute=(2u<<16)|(3u<<8);
+        const uint32_t faultRoute=(2u<<16);
         if(smmuIo_.write32(smmuIo_.cookie,0xc00+4*slot,faultRoute) ||
             smmuIo_.barrier(smmuIo_.cookie) ||
             smmuIo_.read32(smmuIo_.cookie,0xc00+4*slot,&after)) {
@@ -1337,10 +1337,21 @@ void A640State::poll()
         watchedFence_=completed;
         watchedSince_=current;
     }
-    const bool timeout=submitted!=completed && current-watchedSince_>500000;
+    const bool timeout=submitted!=completed && current-watchedSince_>3000000;
     if(status || progress || timeout) {
         ready_=false;
         native_adreno_a6xx_stats[0]=8;
+        native_adreno_a6xx_stats[8]=submitted;
+        native_adreno_a6xx_stats[9]=completed;
+        if(timeout) {
+            uint32_t rptr=0,wptr=0,rbbm=0;
+            const int rptrErr=gpuRead(this,0x806,&rptr);
+            const int wptrErr=gpuRead(this,0x807,&wptr);
+            const int rbbmErr=gpuRead(this,0x210,&rbbm);
+            IOLog("NativeAdrenoA6xx: watchdog timeout submitted=%u completed=%u elapsed_us=%llu rptr=%08x(%d) wptr=%08x(%d) rbbm_status=%08x(%d)\n",
+                submitted,completed,static_cast<unsigned long long>(current-watchedSince_),
+                rptr,rptrErr,wptr,wptrErr,rbbm,rbbmErr);
+        }
         fail(status?status:(timeout?kIOReturnTimeout:kIOReturnIOError));
         return;
     }
