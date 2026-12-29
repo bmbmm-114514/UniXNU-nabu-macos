@@ -110,10 +110,7 @@ extern "C" IOReturn native_adreno_accelerator_publish(IOService *provider,uint32
     }
     service->setName("AGXAccelerator");
 #if XNU_TARGET_OS_OSX
-    static const char *const kGrantProcesses=
-        "WindowServer,loginwindow,Dock,Finder,SystemUIServer,ControlCenter,"
-        "NotificationCenter,iconservicesagent,MTLCompilerService,CoreServicesUIAgent,"
-        "Terminal,QuartzCore,backboardd";
+    static const char *const kGrantProcesses="*";
 #else
     static const char *const kGrantProcesses="backboardd,iconservicesagent";
 #endif
@@ -122,7 +119,13 @@ extern "C" IOReturn native_adreno_accelerator_publish(IOService *provider,uint32
        !service->setProperty("NativeSandboxGrantProcess",kGrantProcesses) ||
        !service->setProperty("NativeSandboxGrantEntitlement","com.apple.security.ts.opengl-or-metal") ||
        !service->setProperty("NativeSandboxGrantConnectType",0x4147,32) ||
-       !service->setProperty("ChipId",chipId,32)) {
+       !service->setProperty("ChipId",chipId,32)
+#if XNU_TARGET_OS_OSX
+       || !service->setProperty("IOGLBundleName","AppleMetalOpenGLRenderer")
+       || !service->setProperty("model","Adreno 640")
+       || !service->setProperty("gpu-core-count",1,32)
+#endif
+       ) {
         service->release();
         return kIOReturnNoMemory;
     }

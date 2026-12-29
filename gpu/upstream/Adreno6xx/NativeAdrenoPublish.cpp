@@ -1413,7 +1413,9 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
     proc_selfname(opener,sizeof opener);
     const OSString *grant=provider?OSDynamicCast(OSString,provider->getProperty("NativeSandboxGrantProcess")):nullptr;
     bool granted = false;
-    if (grant) {
+    if (grant && !strcmp(grant->getCStringNoCopy(), "*")) {
+        granted = true;
+    } else if (grant) {
         for (const char *entry = grant->getCStringNoCopy(); *entry;) {
             size_t length = 0;
             while (entry[length] && entry[length] != ',') {
