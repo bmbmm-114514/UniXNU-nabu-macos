@@ -1134,7 +1134,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 index c61d7c2..bd5807d 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -1276,6 +1276,171 @@ handle_uncategorized(arm_saved_state_t *state)
+@@ -1276,6 +1276,231 @@ handle_uncategorized(arm_saved_state_t *state)
  
  	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
  
@@ -1270,6 +1270,66 @@ index c61d7c2..bd5807d 100644
 +			extern int arm82_sw_emul_eor3_bcax(uint32_t);
 +			if (arm82_sw_emul_eor3_bcax(insn)) {
 +				handled = true;
++			}
++		}
++		/* 11. FEAT_LRCPC2 LDAPUR* / STLUR* (ARMv8.4-RCPC unscaled load-acquire / store-release) */
++		else if ((insn & 0x3F200C00U) == 0x19000000U) {
++			unsigned int size = (insn >> 30) & 0x3U;
++			unsigned int opc = (insn >> 22) & 0x3U;
++			bool valid = (opc == 0U || opc == 1U ||
++			    (opc == 2U && size <= 2U) || (opc == 3U && size <= 1U));
++			if (valid) {
++				unsigned int rt = insn & 0x1FU;
++				unsigned int rn = (insn >> 5) & 0x1FU;
++				int64_t imm9 = (int64_t)((insn >> 12) & 0x1FFU);
++				if (imm9 & 0x100) {
++					imm9 -= 0x200;
++				}
++				uint64_t addr = SW_PAC_GET(rn, true) + (uint64_t)imm9;
++				size_t nbytes = (size_t)1U << size;
++				int err;
++				if (opc == 0U) {
++					/* STLURB / STLURH / STLUR */
++					uint64_t val = SW_PAC_GET(rt, false);
++					__asm__ volatile("dmb ish" ::: "memory");
++					err = is_kern ?
++					    copyout_kern((const char *)&val, (user_addr_t)addr, nbytes) :
++					    copyout((const char *)&val, (user_addr_t)addr, nbytes);
++				} else {
++					/* LDAPURB / LDAPURH / LDAPUR / LDAPURSB / LDAPURSH / LDAPURSW */
++					uint64_t val = 0;
++					err = is_kern ?
++					    copyin_kern((vm_offset_t)addr, (char *)&val, nbytes) :
++					    copyin((user_addr_t)addr, (char *)&val, nbytes);
++					if (err == 0) {
++						__asm__ volatile("dmb ish" ::: "memory");
++						if (opc == 2U) {
++							if (size == 0U) {
++								val = (uint64_t)(int64_t)(int8_t)val;
++							} else if (size == 1U) {
++								val = (uint64_t)(int64_t)(int16_t)val;
++							} else {
++								val = (uint64_t)(int64_t)(int32_t)val;
++							}
++						} else if (opc == 3U) {
++							if (size == 0U) {
++								val = (uint64_t)(uint32_t)(int32_t)(int8_t)val;
++							} else {
++								val = (uint64_t)(uint32_t)(int32_t)(int16_t)val;
++							}
++						}
++						SW_PAC_SET(rt, val, false);
++					}
++				}
++				if (err == 0) {
++					handled = true;
++				} else if (!is_kern) {
++					exception = EXC_BAD_ACCESS;
++					codes[0] = KERN_INVALID_ADDRESS;
++					codes[1] = addr;
++					exception_triage(exception, codes, numcodes);
++					__builtin_unreachable();
++				}
 +			}
 +		}
 +
