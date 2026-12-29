@@ -201,6 +201,8 @@ lba_bytes = 4096
 
 [os_overrides."macos-27.3-26C5035r".adt.product.string]
 "product-soc-name" = "Snapdragon 860"
+"artwork-display-gamut" = "sRGB"
+"ideal-screen-colorspace" = "sRGB"
 
 [os_overrides."macos-27.3-26C5035r".adt.defaults.u32]
 "sleep-disabled" = 1
