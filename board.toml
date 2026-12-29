@@ -178,6 +178,7 @@ archives = [
   "component:AppleKeyStoreState",
   "device:scripts/build-nabu-legacy-display-27.py --pagesize 4096",
   "device:scripts/build-nabu-macos27-ethernet.py",
+  "device:scripts/build-nabu-macos27-usb.py",
   "device:scripts/build-nabu-macos27-adreno.py",
 ]
 
@@ -242,6 +243,7 @@ kernel_args = [
   "apfs-boot-shim=1", "no-lc=1", "cs-lazy=1",
   "ethernet=1", "ca-triple-buffer=1", "ci-mps=0",
   "nabu-touch=1",
+  "nabu-usb=1", "nabu-usb-vbus=1",
   "nabu-gpu=1", "native-adreno-metal=1", "gpu-addon=1", "gpu-owned-coherent=1", "vc-text=1",
   "armcpu-self-ipi=1", "armcpu-edge=1", "timebase-hz=19200000",
 ]

@@ -26,6 +26,7 @@ extern "C" void native_gop_presenter_set_source(IOService *presenter, IOService 
 
 extern "C" void nabu_software_aes_probe(void);
 extern "C" void nabu_ethernet_probe(void);
+extern "C" void nabu_usb_probe(void);
 extern "C" void native_keystore_probe(void);
 extern "C" bool nabu_touch_publish(IOService *platform);
 extern "C" void nabu_cpufreq_start(void);
@@ -551,6 +552,7 @@ void native_legacy_display_late_probe(void) {
     // Second: IOTimeSyncFamily/clocksyncd requires an IOEthernetInterface (en0) MAC to create a TimeSync clock,
     // which WindowServer (QuartzCore) waits on before opening IOMobileFramebuffer and AGXAccelerator.
     nabu_ethernet_probe();
+    nabu_usb_probe();
 #endif
     native_keystore_probe();
     if (IOService *res = IOService::getResourceService()) {
