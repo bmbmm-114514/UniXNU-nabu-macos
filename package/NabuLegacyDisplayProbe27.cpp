@@ -163,6 +163,14 @@ void native_legacy_pm_observed(unsigned stage, IOReturn status, unsigned long or
     native_legacy_pm_ordinal = (uint32_t)ordinal;
     native_legacy_pm_calls = native_legacy_pm_calls + 1;
     if (stage == 3) native_legacy_pm_callbacks = native_legacy_pm_callbacks + 1;
+    {
+        static uint32_t pmObsLog;
+        const uint32_t n = __atomic_fetch_add(&pmObsLog, 1u, __ATOMIC_RELAXED);
+        if (n < 12) {
+            printf("nabu-fb: pm-obs #%u stage=%u status=0x%x ord=%lu\n",
+                   n + 1, stage, (unsigned)status, ordinal);
+        }
+    }
 }
 
 __attribute__((noinline)) void native_legacy_swap_validation_checkpoint(bool, unsigned, const void *, const void *) {

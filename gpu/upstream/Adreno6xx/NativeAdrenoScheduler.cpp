@@ -583,7 +583,7 @@ IOReturn NativeAdrenoScheduler::advance()
                 finishJob(job);
             }
         }
-        while (submit_->outstanding() < 8) {
+        while (submit_->outstanding() < 16) {
             Job *selected=nullptr;
             for (Job &job : jobs_) {
                 if (!job.accepted || job.hardware || heads_[job.queue] != &job ||
@@ -634,7 +634,7 @@ IOReturn NativeAdrenoScheduler::submitLegacy(uint32_t queue,
     if(!hardware || queue>=256) {
         return kIOReturnBadArgument;
     }
-    if(heads_[queue] || submit_->outstanding()>=8) {
+    if(heads_[queue] || submit_->outstanding()>=16) {
         return kIOReturnBusy;
     }
     uint64_t receipt=0;
