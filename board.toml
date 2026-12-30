@@ -227,7 +227,7 @@ text_fixups = [
   "dyld_shared_cache_arm64e.03,5dfde50,c332082a,e303162a",
 ]
 kernel_args = [
-  "serial=3", "cpus=8", "smp=1",
+  "-v", "serial=3", "cpus=8", "smp=1",
   "kt_fixed_zones=120", "-no_slto_panic", "interrupt-masked-debug-mode=0",
   "sched_preemption_disable_debug_mode=0", "validation_disables=0x11040",
   "vm_compression_limit=524288", "cpufreq=3",
@@ -246,7 +246,7 @@ kernel_args = [
   "nabu-touch=1", "nabu-rotate=270",
   "nabu-usb=1", "nabu-usb-vbus=2",
   "nabu-backlight=1", "nabu-battery=1", "nabu-buttons=1",
-  "nabu-gpu=1", "native-adreno-metal=1", "gpu-addon=1", "gpu-owned-coherent=1",
+  "nabu-gpu=1", "native-adreno-metal=1", "gpu-addon=1", "gpu-owned-coherent=1", "vc-text=1",
   "armcpu-self-ipi=1", "armcpu-edge=1", "timebase-hz=19200000",
 ]
 
