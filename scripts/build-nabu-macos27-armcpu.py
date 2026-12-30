@@ -101,6 +101,25 @@ def patch_sm8150_armcpu(text):
         '    if (intid == gVirtualTimerPpi) {\n',
         'ArmCpu.cpp sleep timer dispatch',
     )
+    text = replace_exact(
+        text,
+        'extern "C" char LowResetVectorBase[], LowResetVectorEnd[], ResetHandlerData[], const_boot_args[];\n',
+        'extern "C" char LowResetVectorBase[], LowResetVectorEnd[], ResetHandlerData[], const_boot_args[], CpuDataEntries[];\n'
+        'extern "C" uint64_t cpu_ttep;\n',
+        'ArmCpu.cpp CpuDataEntries/cpu_ttep externs',
+    )
+    text = replace_exact(
+        text,
+        '  cleanToMemory (LowResetVectorBase, 0x10000);   // reset vector, start_cpu and the code up to the MMU enable\n'
+        '  cleanToMemory (ResetHandlerData, 0x1000);\n'
+        '  cleanToMemory (const_boot_args, 0x1000);\n',
+        '  cleanToMemory (LowResetVectorBase, 0x10000);   // reset vector, start_cpu and the code up to the MMU enable\n'
+        '  cleanToMemory (ResetHandlerData, 0x1000);\n'
+        '  cleanToMemory (const_boot_args, 0x1000);\n'
+        '  cleanToMemory (&cpu_ttep, sizeof (cpu_ttep));\n'
+        '  cleanToMemory (CpuDataEntries, 0x1000);\n',
+        'ArmCpu.cpp startCPU cache clean',
+    )
     return text
 
 

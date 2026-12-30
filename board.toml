@@ -180,6 +180,7 @@ archives = [
   "device:scripts/build-nabu-macos27-ethernet.py",
   "device:scripts/build-nabu-macos27-usb.py",
   "device:scripts/build-nabu-macos27-peripherals.py",
+  "device:scripts/build-nabu-macos27-modem.py",
   "device:scripts/build-nabu-macos27-adreno.py",
 ]
 
@@ -245,7 +246,7 @@ kernel_args = [
   "ethernet=1", "ca-triple-buffer=1", "ci-mps=0",
   "nabu-touch=1", "nabu-rotate=270",
   "nabu-usb=1", "nabu-usb-vbus=2",
-  "nabu-backlight=1", "nabu-battery=1", "nabu-buttons=1",
+  "nabu-backlight=1", "nabu-battery=1", "nabu-buttons=1", "nabu-modem=2",
   "nabu-gpu=1", "native-adreno-metal=1", "gpu-addon=1", "gpu-owned-coherent=1", "vc-text=1",
   "armcpu-self-ipi=1", "armcpu-edge=1", "timebase-hz=19200000",
 ]

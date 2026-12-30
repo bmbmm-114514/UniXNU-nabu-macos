@@ -31,6 +31,12 @@
             reg = <0 0x98f15000 0 0x2000>;
             no-map;
         };
+
+        // MPSS RMTFS shared memory reservation (3 MiB inside 0xc0000000..0x380000000).
+        rmtfs@fe101000 {
+            reg = <0 0xfe101000 0 0x300000>;
+            no-map;
+        };
     };
     soc {
         // Cover GCC (0x00100000), UFS (0x01d84000), apps_smmu (0x15000000), and GIC (0x17a00000).
