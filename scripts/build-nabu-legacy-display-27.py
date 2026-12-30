@@ -449,8 +449,8 @@ extern "C" int boot_progress_prepare_scanout(void) {return 1;}
 extern "C" void boot_progress_cancel_scanout(void) {}
 extern "C" void boot_progress_stage(const char *) {}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}
-extern "C" IOReturn qcom_dsi_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
-extern "C" IOReturn sheng_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
+extern "C" IOReturn sheng_backlight_set_level(int32_t);
+extern "C" IOReturn qcom_dsi_backlight_set_level(int32_t level_q16) {return sheng_backlight_set_level(level_q16);}
 extern "C" IOReturn qcom_dsi_backlight_set_nits(int32_t) {return kIOReturnUnsupported;}
 // Strong no-op stubs for optional Adreno/DPU9 hooks referenced by GopFramebuffer/NativeLegacyDisplay.cpp
 // (static arm64e kernel links reject undefined weak_import chained-fixup imports).
