@@ -12,6 +12,7 @@ Compiles SM8150 MPSS PAS Stage 1 + WCN3990 Wi-Fi Stage 2 bring-up + Qualcomm IPC
   - package/NabuModemFw.c
   - package/NabuModemPas.cpp  (pure kernel thread, no IOKit C++ subclass / __mod_init_func)
   - package/NabuWifiWlfw.cpp  (WCN3990 Stage 2 QMI WLFW + SMMU + VRM + MMIO verify)
+  - package/NabuWifiWmi.cpp   (WCN3990 Stage 3A CE + HTC + WMI-TLV + MAC + SSID scan)
 
 Archives build/nabu-modem/libNabuModem.a.
 """
@@ -42,6 +43,7 @@ BSD_C_SOURCES = (
 CPP_SOURCES = (
     'NabuModemPas.cpp',
     'NabuWifiWlfw.cpp',
+    'NabuWifiWmi.cpp',
 )
 
 

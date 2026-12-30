@@ -12,6 +12,7 @@
 //      no IOKit C++ subclasses or global C++ constructors (0 __mod_init_func).
 
 #include "NabuWifiWlfw.h"
+#include "NabuWifiWmi.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -1274,6 +1275,11 @@ bool nabu_wifi_wlfw_run(const NabuWlfwHostOps *ops, uint32_t wlfwNode,
     if (!step13WlanCfg(s)) return false;
     if (!step14WlanModeMission(s)) return false;
     if (!step15MmioVerify()) return false;
+
+    // ---- Stage 3A: Copy Engine + HTC + WMI-TLV + Real MAC + SSID Scan ----
+    if (!nabu_wifi_wmi_start()) {
+        IOLog("NabuWifi: Stage 3A WMI thread failed to start\n");
+    }
 
     return true;
 }
