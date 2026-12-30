@@ -226,7 +226,7 @@ text_fixups = [
   "dyld_shared_cache_arm64e.03,5dfde50,c332082a,e303162a",
 ]
 kernel_args = [
-  "-v", "serial=3", "debug=0x14e", "cpus=8", "smp=1",
+  "serial=3", "cpus=8", "smp=1",
   "kt_fixed_zones=120", "-no_slto_panic", "interrupt-masked-debug-mode=0",
   "sched_preemption_disable_debug_mode=0", "validation_disables=0x11040",
   "vm_compression_limit=524288", "cpufreq=3",
@@ -244,7 +244,7 @@ kernel_args = [
   "ethernet=1", "ca-triple-buffer=1", "ci-mps=0",
   "nabu-touch=1",
   "nabu-usb=1", "nabu-usb-vbus=1",
-  "nabu-gpu=1", "native-adreno-metal=1", "gpu-addon=1", "gpu-owned-coherent=1", "vc-text=1",
+  "nabu-gpu=1", "native-adreno-metal=1", "gpu-addon=1", "gpu-owned-coherent=1",
   "armcpu-self-ipi=1", "armcpu-edge=1", "timebase-hz=19200000",
 ]
 

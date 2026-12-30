@@ -304,13 +304,13 @@ IOReturn NativeAdrenoA6xxPower::buildTables()
         return reject("required-resources", kIOReturnNotFound, ResourceCount, 0, seen, (1u << ResourceCount) - 1);
     }
 
-    /* RPMH_REGULATOR_LEVEL_NOM (256) for 585 MHz (supported on all SM8150/SD860 bins).
+    /* RPMH_REGULATOR_LEVEL_NOM_L1 (320) for 675 MHz (SD860 speed bin 0x2).
      * gpu_cc_gmu_clk_src runs 200 MHz at VDD_MIN (48). */
     uint32_t gpuVote;
     uint32_t gmuVote;
-    if (!arcVote(resources[0], resources[1], 256, &gpuVote)) {
+    if (!arcVote(resources[0], resources[1], 320, &gpuVote)) {
         return reject("gpu-arc-level", kIOReturnUnsupported, 0,
-            resources[0].auxiliaryOffset, little32(resources[0].auxiliary), 256);
+            resources[0].auxiliaryOffset, little32(resources[0].auxiliary), 320);
     }
     if (!arcVote(resources[2], resources[1], 48, &gmuVote)) {
         return reject("gmu-arc-level", kIOReturnUnsupported, 2,
@@ -347,14 +347,14 @@ IOReturn NativeAdrenoA6xxPower::buildTables()
     IOLog("NativeAdrenoA6xx: ARC votes gpu=%08x gmu=%08x gfx=%u mx=%u cx=%u\n",
         gpuVote, gmuVote, tables_.gfxIndex, tables_.mxIndex, tables_.cxIndex);
 
-    /* hfi_dcvstable_cmd: two GPU levels (off, 585 MHz NOM) with the unused ACD
+    /* hfi_dcvstable_cmd: two GPU levels (off, 675 MHz NOM_L1) with the unused ACD
      * threshold field at its kgsl_hfi.c value, then two GMU levels. */
     tables_.performance[0] = 2;
     tables_.performance[1] = 2;
     tables_.performance[3] = 0xffffffff;
     tables_.performance[5] = gpuVote;
     tables_.performance[6] = 0xffffffff;
-    tables_.performance[7] = 585000;
+    tables_.performance[7] = 675000;
     tables_.performance[52] = gmuVote;
     tables_.performance[53] = 200000;
 

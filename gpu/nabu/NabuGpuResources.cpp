@@ -141,7 +141,7 @@ extern "C" int native_adreno_a6xx_resources(NativeAdrenoA6xxResources *out)
     r.zap={0x98f15000,0x2000};
     r.chipId=0x06040001;
     r.gmemBytes=0x100000;
-    r.frequencyHz=585000000;
+    r.frequencyHz=675000000;
     r.highestBankBit=15;
     r.minAccessLength=32;
     r.ubwcMode=3;
@@ -209,7 +209,7 @@ extern "C" int native_adreno_a6xx_resources(NativeAdrenoA6xxResources *out)
     for(const auto &w:windows)ok=window(node,w.name,w.pa,w.size,w.target) && ok;
     const struct {const char *key;uint32_t expected,*target;} scalars[]={
         {"chip-id",0x06040001,&r.chipId},{"gmem-bytes",0x100000,&r.gmemBytes},
-        {"frequency-hz",585000000,&r.frequencyHz},{"highest-bank-bit",15,&r.highestBankBit},
+        {"frequency-hz",675000000,&r.frequencyHz},{"highest-bank-bit",15,&r.highestBankBit},
         {"min-access-length",32,&r.minAccessLength},{"ubwc-mode",3,&r.ubwcMode},
         {"gpu-bank",0,&r.gpuBank},{"gpu-asid",1,&r.gpuAsid},{"gpu-slot",0,&r.gpuSlot},
         {"gpu-sid",0,&r.gpuSid},{"gpu-sid-mask",0x401,&r.gpuSidMask},
