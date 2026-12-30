@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build libNabuModem.a for Xiaomi Pad 5 (nabu) on macOS 27.3 (26C5035r, arm64e, 4K).
 
-Compiles SM8150 MPSS PAS Stage 1 bring-up + Qualcomm IPC stack:
+Compiles SM8150 MPSS PAS Stage 1 + WCN3990 Wi-Fi Stage 2 bring-up + Qualcomm IPC stack:
   - package/QcomMdt.c
   - package/QcomSmem.c
   - package/QcomSmp2p.c
@@ -11,10 +11,12 @@ Compiles SM8150 MPSS PAS Stage 1 bring-up + Qualcomm IPC stack:
   - package/QcomQmp.c
   - package/NabuModemFw.c
   - package/NabuModemPas.cpp  (pure kernel thread, no IOKit C++ subclass / __mod_init_func)
+  - package/NabuWifiWlfw.cpp  (WCN3990 Stage 2 QMI WLFW + SMMU + VRM + MMIO verify)
 
 Archives build/nabu-modem/libNabuModem.a.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
 import json
@@ -36,6 +38,10 @@ C_SOURCES = (
 )
 BSD_C_SOURCES = (
     'NabuModemFw.c',
+)
+CPP_SOURCES = (
+    'NabuModemPas.cpp',
+    'NabuWifiWlfw.cpp',
 )
 
 
@@ -76,6 +82,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tree', type=Path, default=Path.cwd())
     parser.add_argument('--device', type=Path)
+    parser.add_argument('-j', '--jobs', type=int, default=8)
     args = parser.parse_args()
 
     tree = args.tree.resolve()
@@ -99,37 +106,35 @@ def main():
     c_rec = json.loads((obj_base / 'osfmk/DEVELOPMENT/startup.o.json').read_text().strip().rstrip(','))
     bsd_rec = json.loads((obj_base / 'bsd/DEVELOPMENT/kern_exec.o.json').read_text().strip().rstrip(','))
 
-    objs = []
-
-    # 1. C translation units (freestanding Qcom IPC + BSD VFS firmware helper)
+    # 1 & 2. Compile C and C++ translation units in parallel
     c_flags = ['-DXNU_TARGET_OS_OSX=1', '-Wno-missing-prototypes', '-Wno-unused-function']
-    for name, rec in [(n, c_rec) for n in C_SOURCES] + [(n, bsd_rec) for n in BSD_C_SOURCES]:
+    cpp_flags = ['-DXNU_TARGET_OS_OSX=1', '-Wno-missing-designated-field-initializers']
+
+    tasks = (
+        [(n, c_rec, c_flags, False) for n in C_SOURCES]
+        + [(n, bsd_rec, c_flags, False) for n in BSD_C_SOURCES]
+        + [(n, cpp_rec, cpp_flags, True) for n in CPP_SOURCES]
+    )
+
+    def compile_one(item):
+        name, rec, flags, is_cpp = item
         src = pkg / name
         require(src.is_file(), f'Missing {src}')
         obj = out / (src.stem + '.o')
-        cmd = build.compile_command(rec, src, obj, ['-I', str(pkg)], c_flags)
+        cmd = build.compile_command(rec, src, obj, ['-I', str(pkg)], flags)
         res = subprocess.run(cmd, cwd=rec['directory'], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         (out / (src.stem + '.log')).write_text(res.stdout, encoding='utf-8')
         if res.returncode:
             raise SystemExit(f'{name} failed:\n' + res.stdout[-6000:])
         raw = obj.read_bytes()
         target.check_object(raw, name)
-        objs.append(obj)
+        if is_cpp:
+            require(not has_mod_init(raw), f'{obj.name} unexpectedly contains __DATA,__mod_init_func')
+        return obj
 
-    # 2. NabuModemPas.cpp (pure kernel thread; verify no __mod_init_func)
-    cpp_src = pkg / 'NabuModemPas.cpp'
-    require(cpp_src.is_file(), f'Missing {cpp_src}')
-    cpp_obj = out / 'NabuModemPas.o'
-    cpp_flags = ['-DXNU_TARGET_OS_OSX=1', '-Wno-missing-designated-field-initializers']
-    cpp_cmd = build.compile_command(cpp_rec, cpp_src, cpp_obj, ['-I', str(pkg)], cpp_flags)
-    res = subprocess.run(cpp_cmd, cwd=cpp_rec['directory'], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    (out / 'NabuModemPas.log').write_text(res.stdout, encoding='utf-8')
-    if res.returncode:
-        raise SystemExit('NabuModemPas.cpp failed:\n' + res.stdout[-6000:])
-    cpp_raw = cpp_obj.read_bytes()
-    target.check_object(cpp_raw, 'NabuModemPas.cpp')
-    require(not has_mod_init(cpp_raw), 'NabuModemPas.o unexpectedly contains __DATA,__mod_init_func')
-    objs.append(cpp_obj)
+    workers = max(1, min(args.jobs, len(tasks)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        objs = list(pool.map(compile_one, tasks))
 
     # 3. Archive libNabuModem.a
     archive = out / 'libNabuModem.a'

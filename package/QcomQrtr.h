@@ -11,6 +11,7 @@ extern "C" {
 #endif
 
 #define QCOM_QRTR_HEADER 32u
+#define QCOM_QRTR_MAX_PACKET 8192u
 #define QCOM_QRTR_PORT_CTRL 0xfffffffeu
 #define QCOM_QRTR_NODE_BROADCAST 0xffffffffu
 #define QCOM_QRTR_MAX_LOCAL 12u
@@ -52,6 +53,8 @@ struct QcomQrtr {
     void *data_hook_context;
     /* counters for the log */
     uint32_t rx_packets, rx_data, rx_bad, rx_unrouted, tx_packets, tx_refused, resumes_sent;
+    /* heap-backed TX scratch packet (avoid 8 KiB allocation on 16 KiB kernel stack) */
+    uint8_t tx_buf[QCOM_QRTR_MAX_PACKET];
 };
 
 void qcom_qrtr_init(QcomQrtr *q, uint32_t local_node, QcomQrtrSend send, void *send_context);
@@ -62,7 +65,7 @@ int qcom_qrtr_add_service(QcomQrtr *q, uint32_t service, uint32_t instance, uint
 void qcom_qrtr_start(QcomQrtr *q);
 /* One received packet. Returns 0, or -1 when it was not a valid packet. */
 int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length);
-/* A data packet from our port to the remote's node:port. capacity bounds the packet built on the stack. Returns 0 when queued. */
+/* A data packet from our port to the remote's node:port (built in q->tx_buf, up to QCOM_QRTR_MAX_PACKET). Returns 0 when queued. */
 int qcom_qrtr_send_data(QcomQrtr *q, uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length);
 /* Index of a remote service in the list, -1 when not announced. */
 int qcom_qrtr_find_remote(const QcomQrtr *q, uint32_t service);

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "QcomQrtr.h"
+#include <stddef.h>
 
 static uint16_t le16(const uint8_t *p) {return (uint16_t)(p[0] | (uint16_t)p[1] << 8);}
 static uint32_t le32(const uint8_t *p) {return (uint32_t)le16(p) | (uint32_t)le16(p + 2) << 16;}
@@ -7,11 +8,10 @@ static void put16(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v
 static void put32(uint8_t *p, uint32_t v) {put16(p, v); put16(p + 2, v >> 16);}
 
 #define CTRL_BYTES 20u  /* command and four words */
-#define MAX_PACKET 1200u
 
 void qcom_qrtr_init(QcomQrtr *q, uint32_t local_node, QcomQrtrSend send, void *send_context)
 {
-    *q = (QcomQrtr){0};
+    for (size_t i = 0; i < sizeof *q; ++i) ((uint8_t *)q)[i] = 0;
     q->local_node = local_node;
     q->remote_node = QCOM_QRTR_NODE_BROADCAST;
     q->send = send;
@@ -20,9 +20,9 @@ void qcom_qrtr_init(QcomQrtr *q, uint32_t local_node, QcomQrtrSend send, void *s
 
 static int emit(QcomQrtr *q, uint32_t type, uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
 {
-    uint8_t packet[MAX_PACKET];
+    uint8_t *packet = q->tx_buf;
     const uint32_t padded = (length + 3) & ~3u;
-    if (QCOM_QRTR_HEADER + padded > sizeof packet) return -1;
+    if (length > QCOM_QRTR_MAX_PACKET - QCOM_QRTR_HEADER || QCOM_QRTR_HEADER + padded > sizeof(q->tx_buf)) return -1;
     put32(packet, 1);
     put32(packet + 4, type);
     put32(packet + 8, q->local_node);

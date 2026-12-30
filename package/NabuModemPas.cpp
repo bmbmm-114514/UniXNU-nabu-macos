@@ -38,6 +38,10 @@ extern "C" {
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
 #include "QcomTftpQrtr.h"
+}
+#include "NabuWifiWlfw.h"
+
+extern "C" {
 
 int nabu_modem_addon_ready(void);
 int nabu_modem_fw_open(const char *path, void **handle_out, uint64_t *size_out);
@@ -73,7 +77,6 @@ constexpr uint64_t kCmdDbSize      = 0x00020000ULL;
 constexpr uint64_t kMpssMemBase    = 0x8e000000ULL;
 constexpr uint64_t kMpssMemMaxSize = 0x09600000ULL;
 constexpr uint32_t kPasIdMpss      = 4u;
-constexpr uint64_t kRmtfsMemBase   = 0xfe101000ULL;
 constexpr uint64_t kRmtfsMemSize   = 0x00300000ULL;
 
 // SMEM host & item IDs for MPSS
@@ -103,9 +106,10 @@ constexpr uint32_t kEvGlink        = 1u << 1;
 constexpr uint32_t kEvWdog         = 1u << 2;
 
 // GLINK / QRTR / TFTP / RMTFS sizing
-constexpr uint32_t kIpcrtrIntentSize  = 1200u;
+constexpr uint32_t kIpcrtrIntentSize  = 2048u;  // 8 intents = 16 KiB
 constexpr uint32_t kIpcrtrIntentCount = 8u;
-constexpr uint32_t kTxQueueDepth      = 64u;
+constexpr uint32_t kTxSlotSize        = QCOM_QRTR_MAX_PACKET;  // 8192B (fits 6220B BDF chunk)
+constexpr uint32_t kTxQueueDepth      = 16u;    // 16 x 8 KiB = 128 KiB heap total
 constexpr uint32_t kQrtrLocalNode     = 1u;
 constexpr uint32_t kServlocPort       = 1u;
 constexpr uint32_t kWlfwServiceId     = 0x45u;
@@ -160,7 +164,7 @@ struct Window {
 
 struct TxSlot {
     uint32_t length;
-    uint8_t data[kIpcrtrIntentSize];
+    uint8_t data[kTxSlotSize];
 };
 
 struct ModemState {
@@ -169,8 +173,14 @@ struct ModemState {
     Window apcsW;
     Window aossW;
     Window rscW;
-    Window rmtfsW;
+    IOBufferMemoryDescriptor *rmtfsDesc;
+    uint8_t *rmtfsVa;
+    uint64_t rmtfsPa;
     bool rmtfsAssigned;
+
+    IOBufferMemoryDescriptor *scmBufDesc;
+    uint8_t *scmBufVa;
+    uint64_t scmBufPa;
 
     uint8_t *rmtfsBufs[kRmtfsPartCount];
     bool rmtfsFromFile[kRmtfsPartCount];
@@ -211,6 +221,11 @@ struct ModemState {
     QcomQrtr qrtr;
     QcomTftpServer tftp;
     bool wlfwFound;
+    uint32_t wlfwNode;
+    uint32_t wlfwPort;
+    uint32_t wlfwInst;
+    bool wlfwStage2Attempted;
+    bool wlfwStage2Ok;
 
     TxSlot *txQueue;
     uint32_t txHead;
@@ -225,6 +240,7 @@ struct ModemState {
 
 static ModemState *gModem = nullptr;
 static IOLock *gScmLock = nullptr;
+static IOLock *gScmBufLock = nullptr;
 static volatile uint32_t gStarted = 0;
 
 static inline uint64_t nowUs() {
@@ -311,26 +327,6 @@ static void wcCopy(volatile uint8_t *dst, const uint8_t *src, size_t len) {
         len -= 8u;
     }
     dst = reinterpret_cast<volatile uint8_t *>(d64);
-    while (len) {
-        *dst++ = *src++;
-        --len;
-    }
-    __asm__ volatile("" ::: "memory");
-}
-
-static void wcRead(uint8_t *dst, const volatile uint8_t *src, size_t len) {
-    while (len && (reinterpret_cast<uintptr_t>(src) & 7u)) {
-        *dst++ = *src++;
-        --len;
-    }
-    const volatile uint64_t *s64 = reinterpret_cast<const volatile uint64_t *>(src);
-    while (len >= 8u) {
-        const uint64_t v = *s64++;
-        memcpy(dst, &v, sizeof(v));
-        dst += 8u;
-        len -= 8u;
-    }
-    src = reinterpret_cast<const volatile uint8_t *>(s64);
     while (len) {
         *dst++ = *src++;
         --len;
@@ -480,52 +476,93 @@ static bool scmOk(const ScmReply &r) {
     return !r.timedOut && r.transport == 0 && r.result == 0;
 }
 
-static bool assignRmtfsMem() {
-    if (gModem->rmtfsAssigned) return true;
+static bool ensureScmBuf() {
+    if (!gModem) return false;
+    if (gModem->scmBufDesc && gModem->scmBufVa && gModem->scmBufPa) return true;
+    constexpr uint32_t kBufSize = 0x1000u;
+    static const uint64_t kMasks[2] = {
+        0x00000000fffff000ULL,
+        0x000000fffffff000ULL,
+    };
+    for (unsigned i = 0; i < 2u; ++i) {
+        IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task,
+            (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous,
+            kBufSize,
+            kMasks[i]);
+        if (!desc || desc->prepare() != kIOReturnSuccess) {
+            if (desc) desc->release();
+            continue;
+        }
+        uint8_t *va = static_cast<uint8_t *>(desc->getBytesNoCopy());
+        IOByteCount segLen = 0;
+        const uint64_t pa = desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+        if (!va || !pa || (pa & 0xfffULL) || segLen < kBufSize || (pa >> 40)) {
+            IOLog("NabuModem: scmBuf candidate[%u] rejected va=%p pa=0x%llx len=%llu\n",
+                  i, va, (unsigned long long)pa, (unsigned long long)segLen);
+            desc->complete();
+            desc->release();
+            continue;
+        }
+        bzero(va, kBufSize);
+        gModem->scmBufDesc = desc;
+        gModem->scmBufVa = va;
+        gModem->scmBufPa = pa;
+        IOLog("NabuModem: pre-allocated reusable 4K scmBuf pa=0x%llx va=%p (mask=0x%llx)\n",
+              (unsigned long long)pa, va, (unsigned long long)kMasks[i]);
+        return true;
+    }
+    IOLog("NabuModem: failed to pre-allocate reusable 4K scmBuf\n");
+    return false;
+}
+
+static bool scmMpAssignRegion(uint64_t addr, uint64_t size,
+                              const uint32_t *srcVmids, uint32_t srcCount,
+                              const uint32_t *dstVmids, const uint32_t *dstPerms, uint32_t dstCount,
+                              const char *label) {
+    if (!gModem || !srcVmids || !dstVmids || !dstPerms || srcCount == 0u || srcCount > 8u ||
+        dstCount == 0u || dstCount > 4u) {
+        IOLog("NabuModem: MP_ASSIGN %s invalid args (src=%u dst=%u)\n", label, srcCount, dstCount);
+        return false;
+    }
 
     constexpr uint32_t kBufSize = 0x1000u;
-    IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task,
-        (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous,
-        kBufSize,
-        0x000000fffffff000ULL);
-    if (!desc || desc->prepare() != kIOReturnSuccess) {
-        IOLog("NabuModem: MP_ASSIGN failed to allocate 4K DMA buffer\n");
-        if (desc) desc->release();
+    IOLockLock(gScmBufLock);
+    if (!ensureScmBuf()) {
+        IOLockUnlock(gScmBufLock);
+        IOLog("NabuModem: MP_ASSIGN %s failed to get reusable 4K DMA buffer\n", label);
         return false;
     }
-    uint8_t *va = static_cast<uint8_t *>(desc->getBytesNoCopy());
+    uint8_t *va = gModem->scmBufVa;
+    const uint64_t bufPa = gModem->scmBufPa;
+    if (!va || !bufPa || (bufPa & 0xfffULL) || (bufPa >> 40)) {
+        IOLockUnlock(gScmBufLock);
+        IOLog("NabuModem: MP_ASSIGN %s invalid DMA buffer PA=0x%llx\n",
+              label, (unsigned long long)bufPa);
+        return false;
+    }
     bzero(va, kBufSize);
-    IOByteCount segLen = 0;
-    const uint64_t bufPa = desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
-    if (!bufPa || (bufPa & 0xfffULL) || segLen < kBufSize || (bufPa >> 40)) {
-        IOLog("NabuModem: MP_ASSIGN invalid DMA buffer PA=0x%llx len=%llu\n",
-              (unsigned long long)bufPa, (unsigned long long)segLen);
-        desc->complete();
-        desc->release();
-        return false;
-    }
 
-    // +0x000: src[1] = { VMID_HLOS (3) }
-    const uint32_t srcVmid = QCOM_SCM_VMID_HLOS;
-    memcpy(va + 0x000u, &srcVmid, sizeof(srcVmid));
+    // +0x000: src[srcCount]
+    memcpy(va + 0x000u, srcVmids, srcCount * sizeof(uint32_t));
 
-    // +0x040: mem_to_map = { 0xfe101000, 0x300000 }
-    const ScmMemMapInfo mapInfo = {kRmtfsMemBase, kRmtfsMemSize};
+    // +0x040: mem_to_map = { addr, size }
+    const ScmMemMapInfo mapInfo = {addr, size};
     memcpy(va + 0x040u, &mapInfo, sizeof(mapInfo));
 
-    // +0x080: dest[2] = { {HLOS=3, RW=6}, {MSS_MSA=15, RW=6} }
-    const ScmVmPerm dest[2] = {
-        {QCOM_SCM_VMID_HLOS,    QCOM_SCM_PERM_RW, 0ULL, 0u, 0u},
-        {QCOM_SCM_VMID_MSS_MSA, QCOM_SCM_PERM_RW, 0ULL, 0u, 0u},
-    };
-    memcpy(va + 0x080u, dest, sizeof(dest));
+    // +0x080: dest[dstCount]
+    ScmVmPerm dest[4] = {};
+    for (uint32_t i = 0; i < dstCount; ++i) {
+        dest[i] = {dstVmids[i], dstPerms[i], 0ULL, 0u, 0u};
+    }
+    const uint32_t destBytes = dstCount * static_cast<uint32_t>(sizeof(ScmVmPerm));
+    memcpy(va + 0x080u, dest, destBytes);
 
-    // +0x100: ext_args[4] = { src_sz=4, dest_pa=bufPa+0x080, dest_sz=48, spare=0 }
+    // +0x100: ext_args[4] = { src_sz, dest_pa=bufPa+0x080, dest_sz, spare=0 }
     const uint64_t extArgs[4] = {
-        4ULL,
+        static_cast<uint64_t>(srcCount) * sizeof(uint32_t),
         bufPa + 0x080ULL,
-        48ULL,
+        static_cast<uint64_t>(destBytes),
         0ULL,
     };
     memcpy(va + 0x100u, extArgs, sizeof(extArgs));
@@ -534,19 +571,60 @@ static bool assignRmtfsMem() {
 
     const uint32_t fn = qcom_scm_fn(QCOM_SCM_SVC_MP, QCOM_SCM_MP_ASSIGN);
     constexpr uint32_t kArgInfo = 0x1117u;
+    IOLog("NabuModem: MP_ASSIGN %s BEGIN addr=0x%llx size=0x%llx bufPa=0x%llx dst=%u\n",
+          label, (unsigned long long)addr, (unsigned long long)size,
+          (unsigned long long)bufPa, dstCount);
     const ScmReply rep = scmCallEx(fn, kArgInfo,
                                    bufPa + 0x040ULL, 16ULL,
                                    bufPa + 0x000ULL, bufPa + 0x100ULL);
-    desc->complete();
-    desc->release();
+    IOLockUnlock(gScmBufLock);
 
-    IOLog("NabuModem: MP_ASSIGN rmtfs_mem (0x%llx, 0x%llx) -> x0=%lld x1=%lld us=%llu\n",
-          (unsigned long long)kRmtfsMemBase, (unsigned long long)kRmtfsMemSize,
+    IOLog("NabuModem: MP_ASSIGN %s (0x%llx, 0x%llx, dst=%u) -> x0=%lld x1=%lld us=%llu\n",
+          label, (unsigned long long)addr, (unsigned long long)size, dstCount,
           (long long)rep.transport, (long long)rep.result, (unsigned long long)rep.elapsedUs);
-    if (!scmOk(rep)) {
+    return scmOk(rep);
+}
+
+static bool assignRmtfsMem() {
+    if (gModem->rmtfsAssigned) return true;
+    IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task,
+        (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous,
+        kRmtfsMemSize,
+        0x00000000fffff000ULL);
+    if (!desc || desc->prepare() != kIOReturnSuccess) {
+        IOLog("NabuModem: failed to allocate/prepare XNU-owned rmtfs_mem (0x%llxB)\n",
+              (unsigned long long)kRmtfsMemSize);
+        if (desc) desc->release();
         return false;
     }
+    uint8_t *va = static_cast<uint8_t *>(desc->getBytesNoCopy());
+    IOByteCount segLen = 0;
+    const uint64_t pa = desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+    if (!va || !pa || (pa & 0xfffULL) || segLen < kRmtfsMemSize || (pa >> 32)) {
+        IOLog("NabuModem: invalid XNU-owned rmtfs_mem buffer va=%p pa=0x%llx segLen=%llu\n",
+              va, (unsigned long long)pa, (unsigned long long)segLen);
+        desc->complete();
+        desc->release();
+        return false;
+    }
+    bzero(va, static_cast<size_t>(kRmtfsMemSize));
+    cleanToPoc(va, static_cast<size_t>(kRmtfsMemSize));
+
+    const uint32_t src[1] = {QCOM_SCM_VMID_HLOS};
+    const uint32_t dstVmids[2] = {QCOM_SCM_VMID_HLOS, QCOM_SCM_VMID_MSS_MSA};
+    const uint32_t dstPerms[2] = {QCOM_SCM_PERM_RW, QCOM_SCM_PERM_RW};
+    if (!scmMpAssignRegion(pa, kRmtfsMemSize, src, 1u, dstVmids, dstPerms, 2u, "rmtfs_mem")) {
+        desc->complete();
+        desc->release();
+        return false;
+    }
+    gModem->rmtfsDesc = desc;
+    gModem->rmtfsVa = va;
+    gModem->rmtfsPa = pa;
     gModem->rmtfsAssigned = true;
+    IOLog("NabuModem: allocated XNU-owned rmtfs_mem pa=0x%llx va=%p size=0x%llx (zero RAM overlap!)\n",
+          (unsigned long long)pa, va, (unsigned long long)kRmtfsMemSize);
     return true;
 }
 
@@ -856,7 +934,7 @@ static void runSurvey() {
 
 // ---- GLINK TX ring queue & QRTR callbacks ----
 static int qrtrSendCb(void *, const uint8_t *packet, uint32_t length) {
-    if (!gModem || !gModem->txQueue || !packet || !length || length > kIpcrtrIntentSize) return -1;
+    if (!gModem || !gModem->txQueue || !packet || !length || length > kTxSlotSize) return -1;
     if (gModem->txCount >= kTxQueueDepth) {
         gModem->txDropped++;
         IOLog("NabuModem: QRTR TX queue full (dropped=%u, len=%u)\n", gModem->txDropped, length);
@@ -874,7 +952,12 @@ static void pumpGlinkTx() {
     while (gModem->txCount > 0) {
         TxSlot &slot = gModem->txQueue[gModem->txHead];
         const int rc = qcom_glink_send(&gModem->glink, gModem->ipcrtr, slot.data, slot.length);
-        if (rc != QcomGlinkOk) break;
+        if (rc != QcomGlinkOk) {
+            if (rc != QcomGlinkAgain) {
+                IOLog("NabuModem: GLINK send error rc=%d len=%u\n", rc, slot.length);
+            }
+            break;
+        }
         gModem->txHead = (gModem->txHead + 1u) % kTxQueueDepth;
         gModem->txCount--;
     }
@@ -1106,18 +1189,19 @@ static void rmtfsRx(void *, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t 
         const uint8_t *bszPtr = qcom_qmi_tlv(&m, 0x02u, &bszSz);
         const uint32_t callerId = (cidPtr && cidSz == 4u) ? qmiLe32(cidPtr) : 0u;
         const uint32_t buffSize = (bszPtr && bszSz == 4u) ? qmiLe32(bszPtr) : 0u;
-        if (gModem->rmtfsW.va && bszPtr && bszSz == 4u && buffSize <= kRmtfsMemSize) {
+        if (gModem->rmtfsVa && gModem->rmtfsPa && bszPtr && bszSz == 4u && buffSize <= kRmtfsMemSize) {
             p = qmiWriteResultTlv(p, 0u, 0u);
             p[0] = 0x10u;
             qmiPut16(p + 1, 8u);
-            qmiPut64(p + 3, kRmtfsMemBase);
+            qmiPut64(p + 3, gModem->rmtfsPa);
             p += 11;
             IOLog("NabuModem: rmtfs ALLOC_BUFF from %u:%u txn=%u caller_id=%u size=0x%x -> pa=0x%llx\n",
-                  node, fromPort, m.transaction, callerId, buffSize, (unsigned long long)kRmtfsMemBase);
+                  node, fromPort, m.transaction, callerId, buffSize, (unsigned long long)gModem->rmtfsPa);
         } else {
             p = qmiWriteResultTlv(p, 1u, 1u);
-            IOLog("NabuModem: rmtfs ALLOC_BUFF from %u:%u txn=%u caller_id=%u size=0x%x -> ERROR (mapped=%u)\n",
-                  node, fromPort, m.transaction, callerId, buffSize, gModem->rmtfsW.va ? 1u : 0u);
+            IOLog("NabuModem: rmtfs ALLOC_BUFF from %u:%u txn=%u caller_id=%u size=0x%x -> ERROR (ready=%u)\n",
+                  node, fromPort, m.transaction, callerId, buffSize,
+                  (gModem->rmtfsVa && gModem->rmtfsPa) ? 1u : 0u);
         }
         break;
     }
@@ -1135,7 +1219,8 @@ static void rmtfsRx(void *, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t 
         const uint8_t forceSync = (fsPtr && fsSz >= 1u) ? fsPtr[0] : 0u;
         const uint8_t count = (iovPtr && iovSz >= 1u) ? iovPtr[0] : 0u;
 
-        bool ok = (gModem->rmtfsW.va != nullptr) &&
+        bool ok = (gModem->rmtfsVa != nullptr) &&
+                  (gModem->rmtfsPa != 0ULL) &&
                   (callerId >= 1u && callerId <= kRmtfsPartCount) &&
                   (gModem->rmtfsBufs[callerId - 1u] != nullptr) &&
                   (dir <= 1u) &&
@@ -1161,14 +1246,15 @@ static void rmtfsRx(void *, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t 
                     firstNsec = numSec;
                 }
                 if (numSec == 0u) continue;
-                if (static_cast<uint64_t>(dataPa) < kRmtfsMemBase ||
-                    static_cast<uint64_t>(dataPa) >= kRmtfsMemBase + kRmtfsMemSize) {
+                const uint64_t dataPa64 = static_cast<uint64_t>(dataPa);
+                if (dataPa64 < gModem->rmtfsPa ||
+                    dataPa64 >= gModem->rmtfsPa + kRmtfsMemSize) {
                     IOLog("NabuModem: rmtfs RW_IOVEC bad PA caller=%u dir=%u iov[%u] sec=%u pa=0x%08x nsec=%u\n",
                           callerId, dir, i, secAddr, dataPa, numSec);
                     ok = false;
                     break;
                 }
-                const uint64_t memOff  = static_cast<uint64_t>(dataPa) - kRmtfsMemBase;
+                const uint64_t memOff  = dataPa64 - gModem->rmtfsPa;
                 const uint64_t byteOff = static_cast<uint64_t>(secAddr) * 512ULL;
                 const uint64_t byteLen = static_cast<uint64_t>(numSec) * 512ULL;
                 if (memOff > kRmtfsMemSize || byteLen > kRmtfsMemSize - memOff ||
@@ -1179,12 +1265,12 @@ static void rmtfsRx(void *, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t 
                     break;
                 }
                 if (dir == 0u) {
-                    wcCopy(gModem->rmtfsW.va + memOff, partBuf + byteOff, static_cast<size_t>(byteLen));
-                    __asm__ volatile("dsb sy" ::: "memory");
+                    memcpy(gModem->rmtfsVa + memOff, partBuf + byteOff, static_cast<size_t>(byteLen));
+                    cleanToPoc(gModem->rmtfsVa + memOff, static_cast<size_t>(byteLen));
                     gModem->rmtfsReadBytes += byteLen;
                 } else {
-                    __asm__ volatile("dsb sy" ::: "memory");
-                    wcRead(partBuf + byteOff, gModem->rmtfsW.va + memOff, static_cast<size_t>(byteLen));
+                    cleanToPoc(gModem->rmtfsVa + memOff, static_cast<size_t>(byteLen));
+                    memcpy(partBuf + byteOff, gModem->rmtfsVa + memOff, static_cast<size_t>(byteLen));
                     gModem->rmtfsWriteBytes += byteLen;
                 }
                 totalBytes += byteLen;
@@ -1249,6 +1335,9 @@ static void qrtrServiceHook(void *, QcomQrtr *, uint32_t svc, uint32_t inst, uin
           added ? "NEW_SERVER" : "DEL_SERVER", svc, inst, node, port);
     if (added && svc == kWlfwServiceId) {
         gModem->wlfwFound = true;
+        gModem->wlfwNode = node;
+        gModem->wlfwPort = port;
+        gModem->wlfwInst = inst;
         IOLog("NabuModem: *** WLFW (svc=0x45) DISCOVERED! inst=0x%x node=%u port=%u — Stage 1 SUCCESS! ***\n",
               inst, node, port);
     }
@@ -1402,21 +1491,22 @@ static bool attachIrqs() {
     return true;
 }
 
-static bool sendAossLoadStateOn() {
-    qcom_qmp_init(&gModem->qmp, reinterpret_cast<volatile uint32_t *>(gModem->aossW.va),
-                  kAossQmpBytes, kickAop, nullptr);
-    const uint64_t openDeadline = nowMs() + 1000ULL;
-    while (qcom_qmp_step(&gModem->qmp) > 0 && gModem->qmp.state != QcomQmpOpen && nowMs() < openDeadline) {
-        IOSleep(1);
-    }
+static bool sendAossQmpMsg(const char *msg) {
     if (gModem->qmp.state != QcomQmpOpen) {
-        IOLog("NabuModem: AOSS QMP open failed (state=%d)\n", gModem->qmp.state);
-        return false;
+        qcom_qmp_init(&gModem->qmp, reinterpret_cast<volatile uint32_t *>(gModem->aossW.va),
+                      kAossQmpBytes, kickAop, nullptr);
+        const uint64_t openDeadline = nowMs() + 1000ULL;
+        while (qcom_qmp_step(&gModem->qmp) > 0 && gModem->qmp.state != QcomQmpOpen && nowMs() < openDeadline) {
+            IOSleep(1);
+        }
+        if (gModem->qmp.state != QcomQmpOpen) {
+            IOLog("NabuModem: AOSS QMP open failed (state=%d)\n", gModem->qmp.state);
+            return false;
+        }
     }
-    static const char kMsg[] = "{class: image, res: load_state, name: modem, val: on}";
-    const int sr = qcom_qmp_send(&gModem->qmp, kMsg);
+    const int sr = qcom_qmp_send(&gModem->qmp, msg);
     if (sr != QcomQmpSending) {
-        IOLog("NabuModem: AOSS QMP send failed (rc=%d)\n", sr);
+        IOLog("NabuModem: AOSS QMP send failed (rc=%d, msg=\"%s\")\n", sr, msg);
         return false;
     }
     const uint64_t sendDeadline = nowMs() + 1000ULL;
@@ -1425,11 +1515,15 @@ static bool sendAossLoadStateOn() {
     }
     if (gModem->qmp.state != QcomQmpOpen) {
         qcom_qmp_abandon(&gModem->qmp);
-        IOLog("NabuModem: AOSS QMP \"%s\" timed out\n", kMsg);
+        IOLog("NabuModem: AOSS QMP \"%s\" timed out\n", msg);
         return false;
     }
-    IOLog("NabuModem: AOSS QMP \"%s\" ACKED\n", kMsg);
+    IOLog("NabuModem: AOSS QMP \"%s\" ACKED\n", msg);
     return true;
+}
+
+static bool sendAossLoadStateOn() {
+    return sendAossQmpMsg("{class: image, res: load_state, name: modem, val: on}");
 }
 
 static int mdtReadCb(void *ctx, uint64_t off, void *to, size_t len) {
@@ -1613,26 +1707,15 @@ static bool bootModemPas(void *fwHandle, uint64_t fwSize) {
           loadCount, (unsigned long long)totalCopied, (unsigned long long)totalZeroed,
           (unsigned long long)kMpssMemBase);
 
-    // 10.5 Assign rmtfs_mem (0xfe101000, 0x300000) to HLOS + MSS_MSA via 7-arg QCOM_SCM_MP_ASSIGN
-    //      BEFORE PAS_AUTH_AND_RESET(4), and WC-map it ONLY AFTER MP_ASSIGN succeeds!
+    // 10.5 Allocate a real XNU-owned 3 MiB contiguous < 4 GiB DMA buffer for rmtfs_mem
+    //      and assign it to HLOS + MSS_MSA via 7-arg QCOM_SCM_MP_ASSIGN BEFORE PAS_AUTH_AND_RESET(4).
+    //      Do NOT map it with kIOMapWriteCombineCache (avoid WC/WB cache aliasing on XNU RAM).
     if (!assignRmtfsMem()) {
         IOLog("NabuModem: assignRmtfsMem failed, aborting PAS_AUTH_AND_RESET(4)\n");
         metaDesc->complete();
         metaDesc->release();
         dropMssOnly();
         return false;
-    }
-    if (!gModem->rmtfsW.va) {
-        if (!mapWindow(gModem->rmtfsW, kRmtfsMemBase, kRmtfsMemSize, kIOMapWriteCombineCache)) {
-            IOLog("NabuModem: failed to WC-map rmtfs_mem 0x%llx (0x%llx)\n",
-                  (unsigned long long)kRmtfsMemBase, (unsigned long long)kRmtfsMemSize);
-            metaDesc->complete();
-            metaDesc->release();
-            dropMssOnly();
-            return false;
-        }
-        IOLog("NabuModem: WC-mapped rmtfs_mem 0x%llx (0x%llx)\n",
-              (unsigned long long)kRmtfsMemBase, (unsigned long long)kRmtfsMemSize);
     }
 
     IOLog("NabuModem: calling PAS_AUTH_AND_RESET(4)...\n");
@@ -1728,6 +1811,9 @@ static bool startGlinkAndQrtr() {
     // Register in-kernel RMTFS (svc=0x0e, inst=0x1, port=0x10)
     (void)qcom_qrtr_add_service(&gModem->qrtr, kRmtfsSvcId, kRmtfsInst, kRmtfsPort, rmtfsRx, nullptr);
 
+    // Bind client-only QRTR port 0x20 (service=0: NOT announced) for WCN3990 WLFW Stage 2
+    (void)qcom_qrtr_add_service(&gModem->qrtr, 0u, 0u, kNabuWlfwClientPort, nabu_wifi_wlfw_rx, nullptr);
+
     // Init GLINK SMEM transport: desc[0]=tx_tail, desc[1]=tx_head, desc[2]=rx_tail, desc[3]=rx_head
     volatile uint32_t *d = reinterpret_cast<volatile uint32_t *>(desc);
     const QcomGlinkFifo tx = {&d[1], &d[0], txf, txSize};
@@ -1747,6 +1833,48 @@ static bool startGlinkAndQrtr() {
     IOLog("NabuModem: GLINK SMEM + QRTR + PD-Mapper(0x40) + TFTP(0x1000) + RMTFS(0x0e:0x1) started, polling VERSION...\n");
     serviceGlink();
     return true;
+}
+
+// ---- WLFW Stage 2 Host Ops Bridge ----
+static bool wlfwHostPumpOnce(void *, uint32_t waitMs) {
+    uint32_t ev = 0;
+    if (waitMs > 0u) {
+        ev = waitEvents(waitMs);
+    } else {
+        ev = __atomic_exchange_n(&gModem->pendingEvents, 0u, __ATOMIC_ACQ_REL);
+    }
+    if (ev & kEvWdog) {
+        handleWdog();
+        return false;
+    }
+    if ((ev & (kEvSmp2p | kEvGlink)) || !gModem->handedOver) {
+        serviceSmp2p();
+    }
+    if ((gModem->slaveBits & kSmp2pFatal) || __atomic_load_n(&gModem->wdogIrqs, __ATOMIC_ACQUIRE) > 0u) {
+        return false;
+    }
+    serviceGlink();
+    return true;
+}
+
+static uint32_t wlfwHostTxPending(void *) {
+    return gModem ? gModem->txCount : 0u;
+}
+
+static bool wlfwHostScmMpAssign(void *, uint64_t addr, uint64_t size,
+                                const uint32_t *srcVmids, uint32_t srcCount,
+                                const uint32_t *dstVmids, const uint32_t *dstPerms, uint32_t dstCount,
+                                const char *label) {
+    return scmMpAssignRegion(addr, size, srcVmids, srcCount, dstVmids, dstPerms, dstCount, label);
+}
+
+static bool wlfwHostRpmhSend(void *, const uint32_t *addrs, const uint32_t *vals,
+                             unsigned count, const char *label) {
+    return rpmhSendTcs1(addrs, vals, count, label);
+}
+
+static bool wlfwHostQmpSend(void *, const char *msg) {
+    return sendAossQmpMsg(msg);
 }
 
 static void modemThread(void *arg, wait_result_t) {
@@ -1794,6 +1922,11 @@ static void modemThread(void *arg, wait_result_t) {
         return;
     }
 
+    if (!ensureScmBuf()) {
+        nabu_modem_fw_close(fwHandle);
+        return;
+    }
+
     const bool booted = bootModemPas(fwHandle, fwSize);
     nabu_modem_fw_close(fwHandle);
     fwHandle = nullptr;
@@ -1806,7 +1939,9 @@ static void modemThread(void *arg, wait_result_t) {
         return;
     }
 
-    // Event-driven service loop for SMP2P, GLINK, QRTR, PD-Mapper, TFTP, and WDOG.
+    // Event-driven service loop for SMP2P, GLINK, QRTR, PD-Mapper, TFTP, RMTFS, WLFW Stage 2, and WDOG.
+    unsigned wifiEnable = 1u;
+    PE_parse_boot_argn("nabu-wifi", &wifiEnable, sizeof(wifiEnable));
     uint64_t lastSummaryMs = nowMs();
     for (;;) {
         const bool fastPoll = (gModem->txCount > 0) || !gModem->glink.version_agreed ||
@@ -1820,10 +1955,39 @@ static void modemThread(void *arg, wait_result_t) {
         }
         serviceGlink();
 
+        if (gModem->wlfwFound && !gModem->wlfwStage2Attempted && wifiEnable != 0u) {
+            gModem->wlfwStage2Attempted = true;
+            IOLog("NabuModem: delaying WCN3990 Stage 2 by 8s so GPU ECATS completes...\n");
+            const uint64_t deadline = nowMs() + 8000ULL;
+            bool settleOk = true;
+            while (nowMs() < deadline) {
+                if (!wlfwHostPumpOnce(nullptr, 50u)) {
+                    IOLog("NabuModem: MPSS fatal/wdog during 8s settle, aborting Stage 2\n");
+                    settleOk = false;
+                    break;
+                }
+            }
+            if (settleOk) {
+                IOLog("NabuModem: 8s settle done, launching WCN3990 Stage 2\n");
+                const NabuWlfwHostOps hostOps = {
+                    nullptr,
+                    &gModem->qrtr,
+                    wlfwHostPumpOnce,
+                    wlfwHostTxPending,
+                    wlfwHostScmMpAssign,
+                    wlfwHostRpmhSend,
+                    wlfwHostQmpSend,
+                };
+                gModem->wlfwStage2Ok = nabu_wifi_wlfw_run(&hostOps, gModem->wlfwNode,
+                                                          gModem->wlfwPort, gModem->wlfwInst);
+                IOLog("NabuModem: WCN3990 Stage 2 finished ok=%u\n", gModem->wlfwStage2Ok ? 1u : 0u);
+            }
+        }
+
         const uint64_t t = nowMs();
         if (t - lastSummaryMs >= 15000ULL) {
             lastSummaryMs = t;
-            IOLog("NabuModem: status glink(ver=%u up=%u rx=%u tx=%u unk=%u) qrtr(hello=%u rnode=%u rsvcs=%u rx=%u tx=%u) tftp(rrq=%u hit=%u miss=%u) rmtfs(open=%u rw=%u) wlfw=%u irqs(s=%u g=%u w=%u)\n",
+            IOLog("NabuModem: status glink(ver=%u up=%u rx=%u tx=%u unk=%u) qrtr(hello=%u rnode=%u rsvcs=%u rx=%u tx=%u) tftp(rrq=%u hit=%u miss=%u) rmtfs(open=%u rw=%u) wlfw=%u wifi2=%u irqs(s=%u g=%u w=%u)\n",
                   gModem->glink.version_agreed, (gModem->ipcrtr && gModem->ipcrtr->up) ? 1u : 0u,
                   gModem->glink.rx_messages, gModem->glink.tx_messages, gModem->glink.unknown_opens,
                   gModem->qrtr.hello_received, gModem->qrtr.remote_node, gModem->qrtr.remote_count,
@@ -1831,6 +1995,7 @@ static void modemThread(void *arg, wait_result_t) {
                   gModem->tftp.rrq_count, gModem->tftp.served_count, gModem->tftp.enoent_count,
                   gModem->rmtfsOpenCount, gModem->rmtfsRwCount,
                   gModem->wlfwFound ? 1u : 0u,
+                  gModem->wlfwStage2Ok ? 1u : 0u,
                   __atomic_load_n(&gModem->smp2pIrqs, __ATOMIC_RELAXED),
                   __atomic_load_n(&gModem->glinkIrqs, __ATOMIC_RELAXED),
                   __atomic_load_n(&gModem->wdogIrqs, __ATOMIC_RELAXED));
@@ -1849,7 +2014,8 @@ extern "C" void nabu_modem_probe(void) {
         return;
     }
     gScmLock = IOLockAlloc();
-    if (!gScmLock) {
+    gScmBufLock = IOLockAlloc();
+    if (!gScmLock || !gScmBufLock) {
         IOLog("NabuModem: IOLockAlloc failed\n");
         return;
     }

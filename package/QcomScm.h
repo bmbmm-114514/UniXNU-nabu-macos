@@ -16,6 +16,8 @@
 #define QCOM_SCM_MP_ASSIGN 0x16u
 #define QCOM_SCM_VMID_HLOS 3u
 #define QCOM_SCM_VMID_MSS_MSA 15u
+#define QCOM_SCM_VMID_WLAN 24u
+#define QCOM_SCM_VMID_WLAN_CE 25u
 #define QCOM_SCM_PERM_RW 6u
 #define QCOM_SCM_VAL 0u
 #define QCOM_SCM_RO 1u
