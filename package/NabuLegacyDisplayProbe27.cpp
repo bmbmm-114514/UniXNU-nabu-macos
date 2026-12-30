@@ -472,10 +472,14 @@ __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *obj
     unsigned phase = 0;
     PE_parse_boot_argn("offline-legacy-phase", &phase, sizeof(phase));
     PE_Video video = {};
+    unsigned rot = 0;
+    PE_parse_boot_argn("nabu-rotate", &rot, sizeof(rot));
     if (enabled < 1 || enabled > 3 || phase != 4 || unitScaleChosen || PE_current_console(&video) ||
-        video.v_width != width || video.v_height != height || video.v_rotate ||
-        mapping->getPhysicalAddress() != video.v_baseAddr)
+        video.v_rotate || mapping->getPhysicalAddress() != video.v_baseAddr)
         return false;
+    const bool dimsMatch = (video.v_width == width && video.v_height == height) ||
+                           (rot == 270u && video.v_width == height && video.v_height == width);
+    if (!dimsMatch) return false;
     unitScaleChosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
     if (!unitScaleChosen || !publishOrMatchWord(unitScaleChosen, "display-scale", enabled, unitScaleAdded) ||
         !publishOrMatchWord(unitScaleChosen, "display-rotation", video.v_rotate, unitRotationAdded)) {

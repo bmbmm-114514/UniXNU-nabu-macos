@@ -49,6 +49,8 @@ class NabuBattery : public IOPMPowerSource {
     uint16_t apidChgr = NabuSpmi::kInvalidApid;
     bool published = false;
     bool loggedInitial = false;
+    bool haveValidSoc = false;
+    uint8_t lastRawSoc = 0;
     int lastRootAc = -1;
 
     void setNum(const char *key, int64_t value) {
@@ -76,13 +78,48 @@ class NabuBattery : public IOPMPowerSource {
     void pollOnce() {
         NabuSpmi &spmi = NabuSpmi::shared();
 
-        uint8_t soc0 = 0, soc1 = 0;
-        if (!spmi.read8(apidSoc, 0x09u, &soc0) || !spmi.read8(apidSoc, 0x0Au, &soc1)) {
+        // PM8150B FG Gen4 BATT_MONOTONIC_SOC (0x4009 primary, 0x400A shadow):
+        // Use atomic 2-byte SPMI bulk read and retry until b0 == b1 (matching Linux qcom_bms/qcom_fg.c).
+        // Never take min(b0, b1) which can under-report if shadow bytes disagree.
+        uint8_t b0 = 0, b1 = 0;
+        bool socReadOk = false;
+        bool socMatched = false;
+        unsigned socTries = 0;
+        for (unsigned t = 0; t < 5u; ++t) {
+            uint16_t raw16 = 0;
+            socTries = t + 1u;
+            if (!spmi.read16(apidSoc, 0x09u, &raw16)) {
+                IODelay(100);
+                continue;
+            }
+            socReadOk = true;
+            b0 = static_cast<uint8_t>(raw16 & 0xffu);
+            b1 = static_cast<uint8_t>((raw16 >> 8) & 0xffu);
+            if (b0 == b1) {
+                socMatched = true;
+                break;
+            }
+            IODelay(200);
+        }
+        if (!socReadOk) {
             return;
         }
-        const uint32_t rawSoc = soc0 < soc1 ? soc0 : soc1;
+        uint32_t rawSoc = b0;
+        if (socMatched) {
+            lastRawSoc = b0;
+            haveValidSoc = true;
+        } else if (haveValidSoc) {
+            rawSoc = lastRawSoc;
+        } else {
+            // Prefer primary BATT_MONOTONIC_SOC (0x09) over min(b0, b1) if shadow never matched.
+            rawSoc = b0;
+        }
         uint32_t pct = 0;
-        if (rawSoc > 0) {
+        if (rawSoc == 0u) {
+            pct = 0u;
+        } else if (rawSoc >= 255u) {
+            pct = 100u;
+        } else {
             pct = ((rawSoc - 1u) * 98u + 126u) / 253u + 1u;
             if (pct > 100u) pct = 100u;
         }
@@ -90,11 +127,28 @@ class NabuBattery : public IOPMPowerSource {
         uint32_t mv = 3800u;
         int32_t ma = 0;
         if (apidInfo != NabuSpmi::kInvalidApid) {
-            uint16_t rawV = 0, rawI = 0;
-            if (spmi.read16(apidInfo, 0xA0u, &rawV)) {
+            uint16_t rawV = 0, rawVCp = 0;
+            bool gotV = false;
+            for (unsigned t = 0; t < 5u; ++t) {
+                if (spmi.read16(apidInfo, 0xA0u, &rawV)) {
+                    gotV = true;
+                    if (spmi.read16(apidInfo, 0xA6u, &rawVCp) && rawV == rawVCp) break;
+                }
+                IODelay(100);
+            }
+            if (gotV) {
                 mv = static_cast<uint32_t>((static_cast<uint64_t>(rawV) * 122070ULL) / 1000000ULL);
             }
-            if (spmi.read16(apidInfo, 0xA2u, &rawI)) {
+            uint16_t rawI = 0, rawICp = 0;
+            bool gotI = false;
+            for (unsigned t = 0; t < 5u; ++t) {
+                if (spmi.read16(apidInfo, 0xA2u, &rawI)) {
+                    gotI = true;
+                    if (spmi.read16(apidInfo, 0xA8u, &rawICp) && rawI == rawICp) break;
+                }
+                IODelay(100);
+            }
+            if (gotI) {
                 const int16_t sRawI = static_cast<int16_t>(rawI);
                 ma = static_cast<int32_t>(-((static_cast<int64_t>(sRawI) * 488281LL) / 1000000LL));
             }
@@ -155,6 +209,7 @@ class NabuBattery : public IOPMPowerSource {
         setNum("AppleRawCurrentCapacity", (kDesignCapacityMah * pct) / 100u);
         setNum("AppleRawMaxCapacity", kDesignCapacityMah);
         setNum("NominalChargeCapacity", kDesignCapacityMah);
+        setNum("MaximumCapacityPercent", 100);
         setNum("InstantAmperage", ma);
         setNum("PermanentFailureStatus", 0);
         setStr(kIOPMPSBatteryHealthKey, "Good");
@@ -190,7 +245,8 @@ class NabuBattery : public IOPMPowerSource {
 
         if (!loggedInitial) {
             loggedInitial = true;
-            IOLog("NabuBattery: soc=%u%% mv=%u ma=%d ext=%u chg=%u\n",
+            IOLog("NabuBattery: apid=%u b0=0x%02x b1=0x%02x match=%u tries=%u soc=%u%% mv=%u ma=%d ext=%u chg=%u\n",
+                  apidSoc, b0, b1, socMatched ? 1u : 0u, socTries,
                   pct, mv, ma, external ? 1u : 0u, charging ? 1u : 0u);
         }
 

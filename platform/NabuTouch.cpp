@@ -458,8 +458,8 @@ struct Frame {
 // Standard Absolute Mouse/Pointer HID descriptor for macOS 27.3:
 // 5-byte Input Report (no Report ID):
 //   byte 0: bit 0 = Button 1 (Left Click), bits 1..7 = constant padding
-//   byte 1..2: Absolute X (uint16_t LE, 0..1600)
-//   byte 3..4: Absolute Y (uint16_t LE, 0..2560)
+//   byte 1..2: Absolute X (uint16_t LE, 0..1600 portrait / 0..2560 landscape 270)
+//   byte 3..4: Absolute Y (uint16_t LE, 0..2560 portrait / 0..1600 landscape 270)
 static const unsigned char kTouchDescriptor[] = {
   0x05,0x01,             // Usage Page (Generic Desktop)
   0x09,0x02,             // Usage (Mouse)
@@ -493,6 +493,52 @@ static const unsigned char kTouchDescriptor[] = {
   0xc0,                  //   End Collection (Physical)
   0xc0                   // End Collection (Application)
 };
+
+static const unsigned char kTouchDescriptorRot270[] = {
+  0x05,0x01,             // Usage Page (Generic Desktop)
+  0x09,0x02,             // Usage (Mouse)
+  0xa1,0x01,             // Collection (Application)
+  0x09,0x01,             //   Usage (Pointer)
+  0xa1,0x00,             //   Collection (Physical)
+  0x05,0x09,             //     Usage Page (Button)
+  0x19,0x01,             //     Usage Minimum (Button 1)
+  0x29,0x01,             //     Usage Maximum (Button 1)
+  0x15,0x00,             //     Logical Minimum (0)
+  0x25,0x01,             //     Logical Maximum (1)
+  0x95,0x01,             //     Report Count (1)
+  0x75,0x01,             //     Report Size (1)
+  0x81,0x02,             //     Input (Data, Variable, Absolute)
+  0x95,0x01,             //     Report Count (1)
+  0x75,0x07,             //     Report Size (7)
+  0x81,0x03,             //     Input (Constant, Variable, Absolute)
+  0x05,0x01,             //     Usage Page (Generic Desktop)
+  0x09,0x30,             //     Usage (X)
+  0x15,0x00,             //     Logical Minimum (0)
+  0x26,0x00,0x0a,        //     Logical Maximum (2560)
+  0x75,0x10,             //     Report Size (16)
+  0x95,0x01,             //     Report Count (1)
+  0x81,0x02,             //     Input (Data, Variable, Absolute)
+  0x09,0x31,             //     Usage (Y)
+  0x15,0x00,             //     Logical Minimum (0)
+  0x26,0x40,0x06,        //     Logical Maximum (1600)
+  0x75,0x10,             //     Report Size (16)
+  0x95,0x01,             //     Report Count (1)
+  0x81,0x02,             //     Input (Data, Variable, Absolute)
+  0xc0,                  //   End Collection (Physical)
+  0xc0                   // End Collection (Application)
+};
+
+static bool nabuTouchRotate270() {
+  static int8_t cached = -1;
+  int8_t c = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+  if (c < 0) {
+    unsigned rot = 0;
+    PE_parse_boot_argn("nabu-rotate", &rot, sizeof(rot));
+    c = (rot == 270u) ? 1 : 0;
+    __atomic_store_n(&cached, c, __ATOMIC_RELEASE);
+  }
+  return c != 0;
+}
 #else
 // Report 1: ten fingers (Tip Switch, Touch Valid, Contact Identifier, X, Y), then Contact Count.
 #define FINGER_DESC \
@@ -677,8 +723,19 @@ class NabuTouchHid : public IOHIDDevice {
     // once either eventDriver is attached or 15s elapsed since start(), always dispatch.
     if (!hasEventDriver() && mach_absolute_time() < readyDeadline) { return; }
     if (frame.count > 0) {
-      const uint16_t x = static_cast<uint16_t>(frame.xs[0]);
-      const uint16_t y = static_cast<uint16_t>(frame.ys[0]);
+      const uint32_t tx = static_cast<uint32_t>(frame.xs[0]);
+      const uint32_t ty = static_cast<uint32_t>(frame.ys[0]);
+      uint16_t x, y;
+      if (nabuTouchRotate270()) {
+        // Portrait (tx: 0..1599, ty: 0..2559) -> Landscape 270 (lx = ty: 0..2559, ly = 1599 - tx: 0..1599)
+        const uint32_t lx = (ty <= 2559u) ? ty : 2559u;
+        const uint32_t ly = (tx <= 1599u) ? (1599u - tx) : 0u;
+        x = static_cast<uint16_t>(lx);
+        y = static_cast<uint16_t>(ly);
+      } else {
+        x = static_cast<uint16_t>(tx);
+        y = static_cast<uint16_t>(ty);
+      }
       const bool wasDown = pointerDown;
       lastPtrX = x;
       lastPtrY = y;
@@ -771,7 +828,13 @@ public:
   IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override
   {
     if (!out) { return kIOReturnBadArgument; }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    const unsigned char *desc = nabuTouchRotate270() ? kTouchDescriptorRot270 : kTouchDescriptor;
+    const size_t descLen = nabuTouchRotate270() ? sizeof(kTouchDescriptorRot270) : sizeof(kTouchDescriptor);
+    *out = IOBufferMemoryDescriptor::withBytes(desc, descLen, kIODirectionNone);
+#else
     *out = IOBufferMemoryDescriptor::withBytes(kTouchDescriptor, sizeof(kTouchDescriptor), kIODirectionNone);
+#endif
     return *out ? kIOReturnSuccess : kIOReturnNoMemory;
   }
   bool start(IOService *provider) override

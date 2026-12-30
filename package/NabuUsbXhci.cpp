@@ -147,6 +147,15 @@ volatile uint32_t gUsbIrqCount = 0;
 volatile uint32_t gSecPolls = 0;
 volatile uint32_t gSecProgress = 0;
 
+// Persistent PM8150B SPMI state for nabu-usb-vbus=2 (autonomous Type-C DRP auto-role)
+MmioRegion gDrpObs;
+MmioRegion gDrpOtgRw;
+uint16_t gDrpOtgApid = 0xffffu;
+uint16_t gDrpTypecApid = 0xffffu;
+bool gDrpActive = false;
+int gDrpLastRole = -1;  // 0=none, 1=charger, 2=host
+int gDrpLastVbus = -1;
+
 // ---------------------------------------------------------------------------
 // Stage 1: SM8150 GCC Clocks & USB30_PRIM_GDSC
 // ---------------------------------------------------------------------------
@@ -520,10 +529,42 @@ bool spmiWriteByteV5(const MmioRegion &rwCh, uint8_t regOff, uint8_t val) {
     return false;
 }
 
+void pollTypecDrp() {
+    if (!gDrpActive || !gDrpObs.va || !gDrpOtgRw.va) return;
+    uint8_t snk = 0, src = 0, misc = 0;
+    if (!spmiReadByteV5(gDrpObs, gDrpTypecApid, 0x06u, snk) ||
+        !spmiReadByteV5(gDrpObs, gDrpTypecApid, 0x08u, src) ||
+        !spmiReadByteV5(gDrpObs, gDrpTypecApid, 0x0bu, misc)) {
+        return;
+    }
+    const bool snkPresent = (snk & 0x0fu) != 0u;  // Rp (Source/Charger attached)
+    const bool srcPresent = (src & 0x0fu) != 0u;  // Rd (Sink/Peripheral attached)
+    const bool wantVbus = srcPresent && !snkPresent;
+    const int role = wantVbus ? 2 : (snkPresent ? 1 : 0);
+    const int vbusInt = wantVbus ? 1 : 0;
+
+    if (vbusInt != gDrpLastVbus) {
+        uint8_t otgEn = 0;
+        if (spmiReadByteV5(gDrpObs, gDrpOtgApid, 0x40u, otgEn)) {
+            const uint8_t next = wantVbus ? static_cast<uint8_t>(otgEn | 1u)
+                                          : static_cast<uint8_t>(otgEn & ~1u);
+            (void)spmiWriteByteV5(gDrpOtgRw, 0x40u, next);
+        }
+        gDrpLastVbus = vbusInt;
+    }
+    if (role != gDrpLastRole) {
+        gDrpLastRole = role;
+        const char *roleStr = (role == 2) ? "host" : (role == 1 ? "charger" : "none");
+        IOLog("NabuUsb: typec role=%s snk=0x%02x src=0x%02x misc=0x%02x vbus=%u\n",
+              roleStr, snk, src, misc, wantVbus ? 1u : 0u);
+    }
+}
+
 void stage4PmicOtgVbus() {
-    unsigned vbusEn = 0;
-    if (!PE_parse_boot_argn("nabu-usb-vbus", &vbusEn, sizeof vbusEn) || vbusEn != 1u) {
-        IOLog("NabuUsb: stage4 OTG VBUS boost skipped (nabu-usb-vbus != 1)\n");
+    unsigned vbusMode = 0;
+    if (!PE_parse_boot_argn("nabu-usb-vbus", &vbusMode, sizeof vbusMode) ||
+        (vbusMode != 1u && vbusMode != 2u)) {
+        IOLog("NabuUsb: stage4 OTG VBUS skipped (nabu-usb-vbus=%u)\n", vbusMode);
         return;
     }
 
@@ -559,6 +600,51 @@ void stage4PmicOtgVbus() {
             typecApid = static_cast<int>(apid);
             typecOwner = owner;
         }
+    }
+
+    if (vbusMode == 2u) {
+        // Autonomous Type-C DRP mode: PM8150B detects both chargers (Rp) and peripherals (Rd).
+        // Clear OTG_EN_SRC_CFG bit 1 (SW control of OTG_EN), set TYPEC_MODE_CFG_REG (0x1544) = 0x00 (DRP),
+        // and dynamically toggle OTG_EN (0x1140) in the 500 ms worker loop.
+        if (foundApid >= 0 && foundOwner == 0u && typecApid >= 0) {
+            const uint16_t otgApid = static_cast<uint16_t>(foundApid);
+            const uint16_t tapid = static_cast<uint16_t>(typecApid);
+            if (mapMmio(gDrpOtgRw, kSpmiChnlsBase + 0x10000ull * static_cast<uint64_t>(otgApid), 0x10000ull)) {
+                uint8_t srcCfg = 0, srcAfter = 0;
+                if (spmiReadByteV5(obs, otgApid, 0x53u, srcCfg)) {
+                    (void)spmiWriteByteV5(gDrpOtgRw, 0x53u, static_cast<uint8_t>(srcCfg & ~(1u << 1)));
+                    (void)spmiReadByteV5(obs, otgApid, 0x53u, srcAfter);
+                }
+                uint8_t modeBefore = 0, modeAfter = 0;
+                (void)spmiReadByteV5(obs, tapid, 0x44u, modeBefore);
+                bool tok = false;
+                if (typecOwner == 0u &&
+                    mapMmio(rwCh, kSpmiChnlsBase + 0x10000ull * static_cast<uint64_t>(tapid), 0x10000ull)) {
+                    tok = spmiWriteByteV5(rwCh, 0x44u, 0x01u);  // TYPEC_DISABLE_CMD
+                    IODelay(200);
+                    tok = tok && spmiWriteByteV5(rwCh, 0x44u, 0x00u);  // Autonomous DRP
+                    (void)spmiReadByteV5(obs, tapid, 0x44u, modeAfter);
+                    rwCh.release();
+                }
+                gDrpObs = obs;
+                obs.map = nullptr;
+                obs.va = nullptr;
+                gDrpOtgApid = otgApid;
+                gDrpTypecApid = tapid;
+                gDrpActive = true;
+                IOLog("NabuUsb: stage4 PM8150B DRP auto-role otgApid=%u typecApid=%u 0x1153:0x%02x->0x%02x 0x1544:0x%02x->0x%02x(%u)\n",
+                      otgApid, tapid, srcCfg, srcAfter, modeBefore, modeAfter, tok ? 1u : 0u);
+                pollTypecDrp();
+            }
+        } else {
+            IOLog("NabuUsb: stage4 DRP unavailable (otgApid=%d owner=%u typecApid=%d), continuing fail-open\n",
+                  foundApid, foundOwner, typecApid);
+        }
+        rwCh.release();
+        obs.release();
+        cnfg.release();
+        core.release();
+        return;
     }
 
     if (foundApid < 0) {
@@ -1164,6 +1250,7 @@ void worker(void *, wait_result_t) {
     for (;;) {
         IOSleep(500);
         if (!gHostController || gHostController->isInactive()) break;
+        if (gDrpActive) pollTypecDrp();
         if (!platformPowerTree()) walkHostTreePower(gHostController, 0);
         OSDictionary *match = IOService::serviceMatching("IOUSBHostDevice");
         OSIterator *devs = match ? IOService::getMatchingServices(match) : nullptr;
