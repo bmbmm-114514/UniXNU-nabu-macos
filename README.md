@@ -1,4 +1,4 @@
-由4N写的README，目前正在修WiFi中，等什么时候完成大部分了再来写README（
+由4N写的README，目前正在修WiFi中，等什么时候可以日用了再来写一下README（
 
 # UniXNU-nabu-macos
 
