@@ -1,3 +1,5 @@
+由4N写的README，目前正在修WiFi中，等什么时候完成大部分了再来写README（
+
 # UniXNU-nabu-macos
 
 **Xiaomi Pad 5（`nabu`，Qualcomm SM8150 / Snapdragon 860，ARMv8.2）** 原生 **macOS 27.3（`26C5035r`，XNU `12377.121.6`，`arm64e`，4KB 页）** 移植仓库，基于 [**UniXNU**](https://github.com/UniXNU/UniXNU) 构建。
