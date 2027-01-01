@@ -398,7 +398,7 @@ public:
     compile_cpp(cpufreq_src, OUT / 'NabuCpuFreq.o')
 
     dpu_vblank_src = DEVICE / 'package/NabuDpuVblank.cpp'
-    compile_cpp(dpu_vblank_src, OUT / 'NabuDpuVblank.o')
+    compile_cpp(dpu_vblank_src, OUT / 'NabuDpuVblank.o', ('-mgeneral-regs-only',))
 
     ks_probe_src = DEVICE / 'package/NabuKeyStoreProbe27.cpp'
     compile_cpp(ks_probe_src, OUT / 'NabuKeyStoreProbe27.o', ('-I', str(DEVICE / 'package'), '-I', str(ROOT / 'drivers/AppleKeyStoreState')))
