@@ -141,25 +141,46 @@ static constexpr char kRenderServer[]="WindowServer";
 #else
 static constexpr char kRenderServer[]="backboardd";
 #endif
-enum : unsigned {NativeAdrenoMaxClients=16};
-static const struct {uint64_t start,bytes;} kClientWindows[NativeAdrenoMaxClients]={
+enum : unsigned {NativeAdrenoMaxClients=32};
+static constexpr struct {uint64_t start,bytes;} kClientWindows[NativeAdrenoMaxClients]={
     {0x20000000ull,0x40000000ull}, /* slot  0: WindowServer / render server (1024 MiB) */
-    {0x60000000ull,0x0AAAA000ull}, /* slot  1: 170.66 MiB */
-    {0x6AAAA000ull,0x0AAAA000ull}, /* slot  2: 170.66 MiB */
-    {0x75554000ull,0x0AAAA000ull}, /* slot  3: 170.66 MiB */
-    {0x7FFFE000ull,0x0AAAA000ull}, /* slot  4: 170.66 MiB */
-    {0x8AAA8000ull,0x0AAAA000ull}, /* slot  5: 170.66 MiB */
-    {0x95552000ull,0x0AAAA000ull}, /* slot  6: 170.66 MiB */
-    {0x9FFFC000ull,0x0AAAA000ull}, /* slot  7: 170.66 MiB */
-    {0xAAAA6000ull,0x0AAAA000ull}, /* slot  8: 170.66 MiB */
-    {0xB5550000ull,0x0AAAA000ull}, /* slot  9: 170.66 MiB */
-    {0xBFFFA000ull,0x0AAAA000ull}, /* slot 10: 170.66 MiB */
-    {0xCAAA4000ull,0x0AAAA000ull}, /* slot 11: 170.66 MiB */
-    {0xD554E000ull,0x0AAAA000ull}, /* slot 12: 170.66 MiB */
-    {0xDFFF8000ull,0x0AAAA000ull}, /* slot 13: 170.66 MiB */
-    {0xEAAA2000ull,0x0AAAA000ull}, /* slot 14: 170.66 MiB */
-    {0xF554C000ull,0x0AAAA000ull}, /* slot 15: 170.66 MiB (ends 0xFFFF6000 <= 0x100000000) */
+    {0x60000000ull,0x05200000ull}, /* slot  1: 82 MiB (2 MiB-aligned) */
+    {0x65200000ull,0x05200000ull}, /* slot  2: 82 MiB */
+    {0x6A400000ull,0x05200000ull}, /* slot  3: 82 MiB */
+    {0x6F600000ull,0x05200000ull}, /* slot  4: 82 MiB */
+    {0x74800000ull,0x05200000ull}, /* slot  5: 82 MiB */
+    {0x79A00000ull,0x05200000ull}, /* slot  6: 82 MiB */
+    {0x7EC00000ull,0x05200000ull}, /* slot  7: 82 MiB */
+    {0x83E00000ull,0x05200000ull}, /* slot  8: 82 MiB */
+    {0x89000000ull,0x05200000ull}, /* slot  9: 82 MiB */
+    {0x8E200000ull,0x05200000ull}, /* slot 10: 82 MiB */
+    {0x93400000ull,0x05200000ull}, /* slot 11: 82 MiB */
+    {0x98600000ull,0x05200000ull}, /* slot 12: 82 MiB */
+    {0x9D800000ull,0x05200000ull}, /* slot 13: 82 MiB */
+    {0xA2A00000ull,0x05200000ull}, /* slot 14: 82 MiB */
+    {0xA7C00000ull,0x05200000ull}, /* slot 15: 82 MiB */
+    {0xACE00000ull,0x05200000ull}, /* slot 16: 82 MiB */
+    {0xB2000000ull,0x05200000ull}, /* slot 17: 82 MiB */
+    {0xB7200000ull,0x05200000ull}, /* slot 18: 82 MiB */
+    {0xBC400000ull,0x05200000ull}, /* slot 19: 82 MiB */
+    {0xC1600000ull,0x05200000ull}, /* slot 20: 82 MiB */
+    {0xC6800000ull,0x05200000ull}, /* slot 21: 82 MiB */
+    {0xCBA00000ull,0x05200000ull}, /* slot 22: 82 MiB */
+    {0xD0C00000ull,0x05200000ull}, /* slot 23: 82 MiB */
+    {0xD5E00000ull,0x05200000ull}, /* slot 24: 82 MiB */
+    {0xDB000000ull,0x05200000ull}, /* slot 25: 82 MiB */
+    {0xE0200000ull,0x05200000ull}, /* slot 26: 82 MiB */
+    {0xE5400000ull,0x05200000ull}, /* slot 27: 82 MiB */
+    {0xEA600000ull,0x05200000ull}, /* slot 28: 82 MiB */
+    {0xEF800000ull,0x05200000ull}, /* slot 29: 82 MiB */
+    {0xF4A00000ull,0x05200000ull}, /* slot 30: 82 MiB */
+    {0xF9C00000ull,0x05200000ull}, /* slot 31: 82 MiB (ends 0xFEE00000 <= 0x100000000) */
 };
+static_assert(unsigned(NativeAdrenoMaxClients) * unsigned(NativeAdrenoAbiMaxQueues) <= 256,
+              "Client queue ranges must fit within NativeAdrenoScheduler's 256-queue table");
+static_assert(kClientWindows[NativeAdrenoMaxClients - 1].start +
+                  kClientWindows[NativeAdrenoMaxClients - 1].bytes <= (1ull << 32),
+              "Client GPU VA windows must fit within the 32-bit SMMU input_bits aperture");
 
 namespace {
 void shiftName(char names[3][17]) {

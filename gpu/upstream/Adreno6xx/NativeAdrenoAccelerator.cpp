@@ -121,7 +121,11 @@ extern "C" IOReturn native_adreno_accelerator_publish(IOService *provider,uint32
        !service->setProperty("NativeSandboxGrantConnectType",0x4147,32) ||
        !service->setProperty("ChipId",chipId,32)
 #if XNU_TARGET_OS_OSX
-       || !service->setProperty("IOGLBundleName","AppleMetalOpenGLRenderer")
+       /* Intentionally omit IOGLBundleName="AppleMetalOpenGLRenderer": AppleMetalOpenGLRenderer
+        * asserts "Unknown GPU!!" on vendor "Qualcomm" without MTLGPUFamilyApple5/7 during
+        * WebCore::collectScreenPropertiesExceptForHDRState() -> CGLQueryRendererInfo().
+        * Omitting IOGLBundleName lets legacy CGL probes fall back cleanly to GLRendererFloat
+        * while keeping full NativeAdrenoMetal HW acceleration for all Metal clients. */
        || !service->setProperty("model","Adreno 640")
        || !service->setProperty("gpu-core-count",1,32)
 #endif

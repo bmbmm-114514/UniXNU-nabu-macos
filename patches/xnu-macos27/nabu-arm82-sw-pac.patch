@@ -199,7 +199,7 @@ index 51ab98c..814ce0d 100644
  	retab
  #else
  	ret
-@@ -2931,3 +2970,725 @@ Lpanic_lockdown_record_debug_data_done:
+@@ -2931,3 +2970,782 @@ Lpanic_lockdown_record_debug_data_done:
  //#include	"globals_asm.h"
  
  /* vim: set ts=4: */
@@ -638,6 +638,63 @@ index 51ab98c..814ce0d 100644
 +	mov		w0, #1
 +	ret
 +9:
++	mov		w0, #0
++	ret
++
++/*
++ * Pure ARMv8.0 helper to read live FP/SIMD double register d0..d31 into *out.
++ * Returns 1 on success, 0 if FP/SIMD is disabled in CPACR_EL1.
++ * Clobbers only x0 and x2.
++ */
++	.text
++	.align 2
++	.globl EXT(arm82_sw_read_dreg)
++LEXT(arm82_sw_read_dreg)
++	ARM64_PROLOG
++	mrs		x2, CPACR_EL1
++	tbz		x2, #20, Lsw_read_dreg_fail
++	and		w0, w0, #0x1F
++	adr		x2, Lsw_read_dreg_tbl
++	add		x2, x2, x0, lsl #3
++	br		x2
++	.align 3
++Lsw_read_dreg_tbl:
++	str		d0,  [x1]; b Lsw_read_dreg_ok
++	str		d1,  [x1]; b Lsw_read_dreg_ok
++	str		d2,  [x1]; b Lsw_read_dreg_ok
++	str		d3,  [x1]; b Lsw_read_dreg_ok
++	str		d4,  [x1]; b Lsw_read_dreg_ok
++	str		d5,  [x1]; b Lsw_read_dreg_ok
++	str		d6,  [x1]; b Lsw_read_dreg_ok
++	str		d7,  [x1]; b Lsw_read_dreg_ok
++	str		d8,  [x1]; b Lsw_read_dreg_ok
++	str		d9,  [x1]; b Lsw_read_dreg_ok
++	str		d10, [x1]; b Lsw_read_dreg_ok
++	str		d11, [x1]; b Lsw_read_dreg_ok
++	str		d12, [x1]; b Lsw_read_dreg_ok
++	str		d13, [x1]; b Lsw_read_dreg_ok
++	str		d14, [x1]; b Lsw_read_dreg_ok
++	str		d15, [x1]; b Lsw_read_dreg_ok
++	str		d16, [x1]; b Lsw_read_dreg_ok
++	str		d17, [x1]; b Lsw_read_dreg_ok
++	str		d18, [x1]; b Lsw_read_dreg_ok
++	str		d19, [x1]; b Lsw_read_dreg_ok
++	str		d20, [x1]; b Lsw_read_dreg_ok
++	str		d21, [x1]; b Lsw_read_dreg_ok
++	str		d22, [x1]; b Lsw_read_dreg_ok
++	str		d23, [x1]; b Lsw_read_dreg_ok
++	str		d24, [x1]; b Lsw_read_dreg_ok
++	str		d25, [x1]; b Lsw_read_dreg_ok
++	str		d26, [x1]; b Lsw_read_dreg_ok
++	str		d27, [x1]; b Lsw_read_dreg_ok
++	str		d28, [x1]; b Lsw_read_dreg_ok
++	str		d29, [x1]; b Lsw_read_dreg_ok
++	str		d30, [x1]; b Lsw_read_dreg_ok
++	str		d31, [x1]; b Lsw_read_dreg_ok
++Lsw_read_dreg_ok:
++	mov		w0, #1
++	ret
++Lsw_read_dreg_fail:
 +	mov		w0, #0
 +	ret
 +
@@ -1134,7 +1191,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 index c61d7c2..bd5807d 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -1276,6 +1276,231 @@ handle_uncategorized(arm_saved_state_t *state)
+@@ -1276,6 +1276,349 @@ handle_uncategorized(arm_saved_state_t *state)
  
  	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
  
@@ -1154,6 +1211,8 @@ index c61d7c2..bd5807d 100644
 +		arm_saved_state64_t *ss64 = saved_state64(state);
 +		uint64_t pc = ss64->pc;
 +		uint64_t new_pc = pc + 4;
++		uint32_t new_cpsr = ss64->cpsr;
++		bool write_cpsr = false;
 +		uint64_t new_lr = ss64->lr;
 +		uint64_t new_x16 = ss64->x[16];
 +		uint64_t new_x17 = ss64->x[17];
@@ -1332,24 +1391,140 @@ index c61d7c2..bd5807d 100644
 +				}
 +			}
 +		}
++		/* 12. FEAT_JSCVT FJCVTZS Wd, Dn (ARMv8.3-A JavaScript double -> int32) */
++		else if ((insn & 0xFFFFFC00U) == 0x1E7E0000U) {
++			extern int arm82_sw_read_dreg(unsigned int, uint64_t *);
++			unsigned int rd = insn & 0x1FU;
++			unsigned int rn = (insn >> 5) & 0x1FU;
++			uint64_t bits = 0ULL;
++			if (arm82_sw_read_dreg(rn, &bits)) {
++				bool sign = (bits >> 63) != 0ULL;
++				uint32_t exp = (uint32_t)((bits >> 52) & 0x7FFU);
++				uint64_t frac = bits & 0x000FFFFFFFFFFFFFULL;
++				uint32_t res = 0U;
++				bool exact = false;
++				if (exp == 0U) {
++					/* +0.0 -> res=0, Z=1; -0.0 or subnormal -> res=0, Z=0 */
++					exact = (!sign && frac == 0ULL);
++				} else if (exp != 0x7FFU) {
++					int32_t e = (int32_t)exp - 1023;
++					if (e >= 0 && e < 84) {
++						uint64_t sig = (1ULL << 52) | frac;
++						uint64_t mag = 0ULL;
++						bool has_frac = false;
++						if (e <= 52) {
++							uint32_t shift = (uint32_t)(52 - e);
++							mag = sig >> shift;
++							has_frac = (shift > 0U) && ((sig & ((1ULL << shift) - 1ULL)) != 0ULL);
++						} else {
++							mag = sig << (uint32_t)(e - 52);
++						}
++						res = sign ? (uint32_t)(0ULL - mag) : (uint32_t)mag;
++						exact = !has_frac && (e <= 31) &&
++						    (sign ? (mag <= 0x80000000ULL) : (mag <= 0x7FFFFFFFULL));
++					}
++				}
++				SW_PAC_SET(rd, (uint64_t)res, false);
++				new_cpsr = (ss64->cpsr & ~0xF0000000U) | (exact ? 0x40000000U : 0U);
++				write_cpsr = true;
++				handled = true;
++			}
++		}
++		/* 13. FEAT_FlagM / FEAT_FlagM2 (CFINV, AXFLAG, XAFLAG, SETF8/16, RMIF) */
++		else if (insn == 0xD500401FU) {
++			/* CFINV: invert PSTATE.C */
++			new_cpsr = ss64->cpsr ^ 0x20000000U;
++			write_cpsr = true;
++			handled = true;
++		} else if (insn == 0xD500405FU) {
++			/* AXFLAG */
++			bool z = ((ss64->cpsr >> 30) & 1U) != 0;
++			bool c = ((ss64->cpsr >> 29) & 1U) != 0;
++			bool v = ((ss64->cpsr >> 28) & 1U) != 0;
++			uint32_t nzcv = ((z || v) ? 0x40000000U : 0U) |
++			    ((c && !v) ? 0x20000000U : 0U);
++			new_cpsr = (ss64->cpsr & ~0xF0000000U) | nzcv;
++			write_cpsr = true;
++			handled = true;
++		} else if (insn == 0xD500403FU) {
++			/* XAFLAG */
++			bool z = ((ss64->cpsr >> 30) & 1U) != 0;
++			bool c = ((ss64->cpsr >> 29) & 1U) != 0;
++			uint32_t nzcv = ((!c && !z) ? 0x80000000U : 0U) |
++			    ((z && c) ? 0x40000000U : 0U) |
++			    ((c || z) ? 0x20000000U : 0U) |
++			    ((!c && z) ? 0x10000000U : 0U);
++			new_cpsr = (ss64->cpsr & ~0xF0000000U) | nzcv;
++			write_cpsr = true;
++			handled = true;
++		} else if ((insn & 0xFFFFBC1FU) == 0x3A00080DU) {
++			/* SETF8 Wn / SETF16 Wn */
++			unsigned int rn = (insn >> 5) & 0x1FU;
++			uint32_t v = (uint32_t)SW_PAC_GET(rn, false);
++			bool is16 = ((insn >> 14) & 1U) != 0;
++			uint32_t msb = is16 ? 15U : 7U;
++			uint32_t low = is16 ? (v & 0xFFFFU) : (v & 0xFFU);
++			bool n_flag = ((v >> msb) & 1U) != 0;
++			bool z_flag = (low == 0U);
++			bool v_flag = (((v >> (msb + 1U)) ^ (v >> msb)) & 1U) != 0;
++			new_cpsr = (ss64->cpsr & ~0xD0000000U) |
++			    (n_flag ? 0x80000000U : 0U) |
++			    (z_flag ? 0x40000000U : 0U) |
++			    (v_flag ? 0x10000000U : 0U);
++			write_cpsr = true;
++			handled = true;
++		} else if ((insn & 0xFFE07C10U) == 0xBA000400U) {
++			/* RMIF Xn, #shift, #mask */
++			unsigned int rn = (insn >> 5) & 0x1FU;
++			unsigned int shift = (insn >> 15) & 0x3FU;
++			uint32_t mask = insn & 0xFU;
++			uint64_t val = SW_PAC_GET(rn, false);
++			uint64_t rot = (shift == 0U) ? val : ((val >> shift) | (val << (64U - shift)));
++			uint32_t new_bits = (uint32_t)(rot & 0xFU) & mask;
++			new_cpsr = (ss64->cpsr & ~(mask << 28)) | (new_bits << 28);
++			write_cpsr = true;
++			handled = true;
++		}
 +
 +		if (handled) {
 +#if defined(HAS_APPLE_PAC)
-+			MANIPULATE_SIGNED_THREAD_STATE(state,
-+			    "mov	x1, %[new_pc]			\n"
-+			    "mov	x3, %[new_lr]			\n"
-+			    "mov	x4, %[new_x16]			\n"
-+			    "mov	x5, %[new_x17]			\n"
-+			    "str	x1, [x0, %[SS64_PC]]		\n"
-+			    "str	x3, [x0, %[SS64_LR]]		\n"
-+			    "stp	x4, x5, [x0, %[SS64_X16]]	\n",
-+			    [new_pc] "r"(new_pc),
-+			    [new_lr] "r"(new_lr),
-+			    [new_x16] "r"(new_x16),
-+			    [new_x17] "r"(new_x17)
-+			    );
++			if (write_cpsr) {
++				MANIPULATE_SIGNED_THREAD_STATE(state,
++				    "mov	x1, %[new_pc]			\n"
++				    "mov	w2, %w[new_cpsr]		\n"
++				    "mov	x3, %[new_lr]			\n"
++				    "mov	x4, %[new_x16]			\n"
++				    "mov	x5, %[new_x17]			\n"
++				    "str	x1, [x0, %[SS64_PC]]		\n"
++				    "str	w2, [x0, %[SS64_CPSR]]		\n"
++				    "str	x3, [x0, %[SS64_LR]]		\n"
++				    "stp	x4, x5, [x0, %[SS64_X16]]	\n",
++				    [new_pc] "r"(new_pc),
++				    [new_cpsr] "r"(new_cpsr),
++				    [new_lr] "r"(new_lr),
++				    [new_x16] "r"(new_x16),
++				    [new_x17] "r"(new_x17)
++				    );
++			} else {
++				MANIPULATE_SIGNED_THREAD_STATE(state,
++				    "mov	x1, %[new_pc]			\n"
++				    "mov	x3, %[new_lr]			\n"
++				    "mov	x4, %[new_x16]			\n"
++				    "mov	x5, %[new_x17]			\n"
++				    "str	x1, [x0, %[SS64_PC]]		\n"
++				    "str	x3, [x0, %[SS64_LR]]		\n"
++				    "stp	x4, x5, [x0, %[SS64_X16]]	\n",
++				    [new_pc] "r"(new_pc),
++				    [new_lr] "r"(new_lr),
++				    [new_x16] "r"(new_x16),
++				    [new_x17] "r"(new_x17)
++				    );
++			}
 +#else
 +			ss64->pc = new_pc;
++			if (write_cpsr) {
++				ss64->cpsr = new_cpsr;
++			}
 +			ss64->lr = new_lr;
 +			ss64->x[16] = new_x16;
 +			ss64->x[17] = new_x17;

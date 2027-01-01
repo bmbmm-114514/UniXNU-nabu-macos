@@ -83,6 +83,7 @@ constexpr uint32_t kCeShadowSrWr4         = 0x00032010u;
 
 constexpr uint32_t kCeIntidBase           = 446u;  // GIC_SPI 414 + 32
 constexpr uint32_t kCeRxGapSlots          = 4u;
+constexpr uint32_t kHostWakeBit           = (1u << 31);
 
 // ---- HTC Protocol Constants ----
 constexpr uint8_t  kHtcTxFlagNeedCredit   = 0x01u;
@@ -200,6 +201,10 @@ constexpr uint32_t kWmiPeerFlagQos              = 0x00000002u;
 constexpr uint32_t kWmiPeerFlagNeedPtk4Way      = 0x00000004u;
 [[maybe_unused]] constexpr uint32_t kWmiPeerFlagNeedGtk2Way = 0x00000010u;
 constexpr uint32_t kWmiPeerFlagHt               = 0x00001000u;
+constexpr uint32_t kWmiPeerFlag40Mhz            = 0x00002000u;
+constexpr uint32_t kWmiPeerFlagLdpc             = 0x00010000u;
+constexpr uint32_t kWmiPeerFlagVht              = 0x02000000u;
+constexpr uint32_t kWmiPeerFlag80Mhz            = 0x04000000u;
 
 constexpr uint32_t kWmiKeyPairwise              = 0x00u;
 constexpr uint32_t kWmiKeyGroup                 = 0x01u;
@@ -207,7 +212,7 @@ constexpr uint32_t kWmiTlvCipherTkip            = 2u;
 constexpr uint32_t kWmiTlvCipherAesCcm          = 4u;
 
 constexpr uint32_t kWmiRcDsFlag                 = 0x00000001u;
-[[maybe_unused]] constexpr uint32_t kWmiRcCw40Flag = 0x00000002u;
+constexpr uint32_t kWmiRcCw40Flag               = 0x00000002u;
 constexpr uint32_t kWmiRcSgiFlag                = 0x00000004u;
 constexpr uint32_t kWmiRcHtFlag                 = 0x00000008u;
 
@@ -251,11 +256,11 @@ constexpr uint32_t kRxAttentionDecryptErr       = (1u << 29);
 constexpr uint32_t kRxAttentionFcsErr           = (1u << 30);
 constexpr uint32_t kRxAttentionMsduDone         = (1u << 31);
 
-constexpr uint32_t kHttTxSlotCount              = 64u;
+constexpr uint32_t kHttTxSlotCount              = 256u;
 constexpr uint32_t kHttTxSlotBufSize            = 2048u;
 constexpr uint32_t kMgmtTxSlotCount             = 16u;
 constexpr uint32_t kMgmtTxSlotBufSize           = 2048u;
-constexpr uint32_t kTxQueueDepth                = 64u;
+constexpr uint32_t kTxQueueDepth                = 256u;
 constexpr uint32_t kTxMaxFrameBytes             = 1600u;
 
 // Matches NabuEthernet.cpp so en0 and WCN3990 STA VDEV share the exact same unicast LAA MAC.
@@ -300,6 +305,9 @@ constexpr uint32_t kWmiPhyMode11A               = 0u;
 constexpr uint32_t kWmiPhyMode11G               = 1u;
 constexpr uint32_t kWmiPhyMode11NA_HT20         = 4u;
 constexpr uint32_t kWmiPhyMode11NG_HT20         = 5u;
+constexpr uint32_t kWmiPhyMode11AC_VHT20        = 8u;
+constexpr uint32_t kWmiPhyMode11AC_VHT40        = 9u;
+constexpr uint32_t kWmiPhyMode11AC_VHT80        = 10u;
 
 constexpr uint32_t kWmiVdevTypeSta              = 2u;
 constexpr uint32_t kWmiVdevSubtypeNone          = 0u;
@@ -749,6 +757,11 @@ struct ScanApEntry {
     bool     hasRsn;
     bool     hasHt;
     bool     hasVht;
+    bool     hasVhtOp;
+    uint8_t  htSecChanOffset;  // HT Op (id=61) byte 1 bits[1:0]: 0=none, 1=above, 3=below
+    uint32_t vhtCaps;          // VHT Cap (id=191) first 4 bytes (LE32)
+    uint8_t  vhtChanWidth;     // VHT Op (id=192) byte 0: 0=20/40, 1=80/160/80+80
+    uint8_t  vhtCenterSeg0;    // VHT Op (id=192) byte 1: center channel index
     uint8_t  rsnGroupCipher;   // 4=CCMP, 2=TKIP
     uint8_t  numRates;
     uint8_t  rates[16];
@@ -812,11 +825,11 @@ struct WifiWmiState {
     DmaBuf   httRxAllocIdx;
     DmaBuf   httRxBufSlabs[kHttRxSlabCount];
     uint32_t httRxAllocSwIdx;
-    DmaBuf   httTxBufs;          // 64 x 2048B TX data slots
+    DmaBuf   httTxBufs;          // 256 x 2048B TX data slots (512 KiB)
     DmaBuf   mgmtTxBuf;          // 16 x 2048B mgmt TX ring
     uint32_t mgmtTxPendingMask;
     uint32_t keysRxLogCount;
-    uint64_t httTxInFlightMask;
+    uint64_t httTxInFlightMask[4];
     uint64_t httTxSubmitMs[kHttTxSlotCount];
     uint32_t ce1RxCount;
     uint32_t httRxDataFrames;
@@ -1162,7 +1175,7 @@ static bool initCopyEngines(WifiWmiState *s) {
         {1u, false, false, 64u, 2048u, 0u},
         {2u, false, false, 64u, 2048u, 0u},
         {3u, true,  false, 32u, 2048u, kCeShadowSrWr3},
-        {4u, true,  true,  128u, 256u, kCeShadowSrWr4},
+        {4u, true,  true,  256u, 256u, kCeShadowSrWr4},
     };
     for (uint32_t i = 0; i < kCeActiveCount; ++i) {
         const PipeSpec &sp = kSpecs[i];
@@ -1601,6 +1614,11 @@ static void parseBssIes(ScanApEntry &ap, const uint8_t *ie, uint32_t ieLen) {
     ap.hasRsn = false;
     ap.hasHt = false;
     ap.hasVht = false;
+    ap.hasVhtOp = false;
+    ap.htSecChanOffset = 0u;
+    ap.vhtCaps = 0u;
+    ap.vhtChanWidth = 0u;
+    ap.vhtCenterSeg0 = 0u;
     ap.rsnGroupCipher = 4u;  // default CCMP
     ap.numRates = 0u;
 
@@ -1626,8 +1644,15 @@ static void parseBssIes(ScanApEntry &ap, const uint8_t *ie, uint32_t ieLen) {
             }
         } else if (id == 45u && len >= 26u) {
             ap.hasHt = true;
+        } else if (id == 61u && len >= 2u) {
+            ap.htSecChanOffset = v[1] & 0x03u;
         } else if (id == 191u && len >= 12u) {
             ap.hasVht = true;
+            ap.vhtCaps = rdLe32(v);
+        } else if (id == 192u && len >= 3u) {
+            ap.hasVhtOp = true;
+            ap.vhtChanWidth = v[0];
+            ap.vhtCenterSeg0 = v[1];
         } else if (id == 48u && len >= 8u) {
             ap.hasRsn = true;
             if (v[2] == 0x00u && v[3] == 0x0fu && v[4] == 0xacu) {
@@ -2021,15 +2046,16 @@ static void handleHttRxInOrd(WifiWmiState *s, const uint8_t *buf, uint32_t len) 
         uint8_t *bufVa = httRxPaddrToVa(s, paddr);
         if (!bufVa) continue;
 
-        cleanToPoc(bufVa, kHttRxBufSize);
+        const uint32_t maxPay = kHttRxBufSize - kHttRxDescV2Size;
+        const uint32_t clampedMsduLen = (msduLen > maxPay) ? maxPay : static_cast<uint32_t>(msduLen);
+        cleanToPoc(bufVa, kHttRxDescV2Size + clampedMsduLen);
         const uint32_t attn = rdLe32(bufVa + kHttRxAttentionOff);
         const uint32_t decapFmt = (rdLe32(bufVa + kHttRxMsduStartInfo1Off) >> 8) & 3u;
         const uint8_t *eth = nullptr;
         uint32_t ethLen = 0u;
         uint16_t ethType = 0u;
         if (!offload && msduLen >= 14u) {
-            const uint32_t maxPay = kHttRxBufSize - kHttRxDescV2Size;
-            if (msduLen > maxPay) msduLen = static_cast<uint16_t>(maxPay);
+            msduLen = static_cast<uint16_t>(clampedMsduLen);
             const bool bad = (attn & (kRxAttentionFcsErr | kRxAttentionDecryptErr | kRxAttentionTkipMicErr | kRxAttentionMgmtType)) != 0u;
             if (!bad && (attn & kRxAttentionMsduDone) != 0u) {
                 const uint8_t *pay = bufVa + kHttRxDescV2Size;
@@ -2071,7 +2097,7 @@ static void handleHttRxInOrd(WifiWmiState *s, const uint8_t *buf, uint32_t len) 
 
         // Recycle buffer immediately back into HTT RX ring (127 < 256/2 guarantees no overrun).
         wrLe32(bufVa + kHttRxAttentionOff, 0u);
-        cleanToPoc(bufVa, kHttRxBufSize);
+        cleanToPoc(bufVa + kHttRxAttentionOff, 4u);
         const uint32_t idx = s->httRxAllocSwIdx;
         paddrs[idx] = paddr;
         s->httRxAllocSwIdx = (idx + 1u) & (kHttRxRingSize - 1u);
@@ -2086,6 +2112,25 @@ static void handleHttRxInOrd(WifiWmiState *s, const uint8_t *buf, uint32_t len) 
     if (needFlush && s->eventsRegistered && s->events.on_rx_flush) {
         s->events.on_rx_flush();
     }
+}
+
+static inline bool httTxSlotInFlight(const WifiWmiState *s, uint32_t id) {
+    return ((s->httTxInFlightMask[id >> 6] >> (id & 63u)) & 1ULL) != 0ULL;
+}
+
+static inline void httTxSetInFlight(WifiWmiState *s, uint32_t id) {
+    s->httTxInFlightMask[id >> 6] |= (1ULL << (id & 63u));
+}
+
+static inline void httTxClearInFlight(WifiWmiState *s, uint32_t id) {
+    s->httTxInFlightMask[id >> 6] &= ~(1ULL << (id & 63u));
+}
+
+static inline bool httTxHasFreeSlot(const WifiWmiState *s) {
+    return (s->httTxInFlightMask[0] != ~0ULL) ||
+           (s->httTxInFlightMask[1] != ~0ULL) ||
+           (s->httTxInFlightMask[2] != ~0ULL) ||
+           (s->httTxInFlightMask[3] != ~0ULL);
 }
 
 static void handleHttRx(WifiWmiState *s, const uint8_t *buf, uint32_t len) {
@@ -2109,7 +2154,7 @@ static void handleHttRx(WifiWmiState *s, const uint8_t *buf, uint32_t len) {
                 if (off + 2u > len) break;
                 const uint16_t id = rdLe16(buf + off);
                 if (id < kHttTxSlotCount) {
-                    s->httTxInFlightMask &= ~(1ULL << id);
+                    httTxClearInFlight(s, id);
                     s->httTxCompletedFrames++;
                 }
             }
@@ -2156,20 +2201,26 @@ static bool httSendEthFrame(WifiWmiState *s, const uint8_t *eth, uint32_t len, b
 
     // Reclaim stale in-flight slots (> 3s old) so ring can never wedge.
     const uint64_t now = nowMs();
-    if (s->httTxInFlightMask == ~0ULL) {
+    if (!httTxHasFreeSlot(s)) {
         for (uint32_t i = 0; i < kHttTxSlotCount; ++i) {
-            if ((now - s->httTxSubmitMs[i]) > 3000ULL) {
-                s->httTxInFlightMask &= ~(1ULL << i);
+            if (httTxSlotInFlight(s, i) && (now - s->httTxSubmitMs[i]) > 3000ULL) {
+                httTxClearInFlight(s, i);
             }
         }
     }
-    if (s->httTxInFlightMask == ~0ULL) {
+    if (!httTxHasFreeSlot(s)) {
         s->httTxDrops++;
         return false;
     }
 
-    uint32_t id = 0u;
-    while (id < kHttTxSlotCount && ((s->httTxInFlightMask >> id) & 1ULL) != 0ULL) ++id;
+    uint32_t id = kHttTxSlotCount;
+    for (uint32_t w = 0u; w < 4u; ++w) {
+        const uint64_t freeBits = ~s->httTxInFlightMask[w];
+        if (freeBits != 0ULL) {
+            id = (w << 6) + static_cast<uint32_t>(__builtin_ctzll(freeBits));
+            break;
+        }
+    }
     if (id >= kHttTxSlotCount) return false;
 
     uint8_t *slotVa = s->httTxBufs.va + id * kHttTxSlotBufSize;
@@ -2216,10 +2267,10 @@ static bool httSendEthFrame(WifiWmiState *s, const uint8_t *eth, uint32_t len, b
     memcpy(cmdBuf + sizeof(HtcHdr) + 1u, &tx, sizeof(tx));
     memcpy(cmdBuf + sizeof(HtcHdr) + 1u + sizeof(tx), slotVa, rawPrefetch);
 
-    s->httTxInFlightMask |= (1ULL << id);
+    httTxSetInFlight(s, id);
     s->httTxSubmitMs[id] = now;
     if (!ceSendPacket(s, 4u, 0u, cmdBuf, totalLen)) {
-        s->httTxInFlightMask &= ~(1ULL << id);
+        httTxClearInFlight(s, id);
         s->httTxDrops++;
         return false;
     }
@@ -2424,8 +2475,8 @@ static bool runHttSetup(WifiWmiState *s) {
     if (!htcSendHtt(s, aggrCmd, sizeof(aggrCmd))) return false;
 
     s->httReady = true;
-    IOLog("NabuWifiWmi: HTT setup COMPLETE (%u.%u, ETHERNET decap, 64 TX / 127 RX slots)\n",
-          s->httVerMajor, s->httVerMinor);
+    IOLog("NabuWifiWmi: HTT setup COMPLETE (%u.%u, ETHERNET decap, %u TX / %u RX slots)\n",
+          s->httVerMajor, s->httVerMinor, kHttTxSlotCount, kHttRxFillCount);
     waitAndPump(s, 30u);
     return true;
 }
@@ -2537,6 +2588,7 @@ static bool sendWmiStopScan(WifiWmiState *s) {
 
 static bool sendWmiStartScan(WifiWmiState *s, const uint8_t *ssid, uint8_t ssidLen,
                              const uint32_t *reqFreqs, uint32_t reqFreqCount) {
+    const bool connected = (s->staState == NW_STA_UP);
     uint16_t chans[kScanChannelCount];
     uint32_t nChans = 0u;
     if (reqFreqs && reqFreqCount > 0u) {
@@ -2559,8 +2611,13 @@ static bool sendWmiStartScan(WifiWmiState *s, const uint8_t *ssid, uint8_t ssidL
             return true;
         }
     } else {
-        for (uint32_t j = 0; j < kScanChannelCount; ++j) chans[j] = kScanChannelsMhz[j];
-        nChans = kScanChannelCount;
+        for (uint32_t j = 0; j < kScanChannelCount; ++j) {
+            const uint16_t mhz = kScanChannelsMhz[j];
+            if (connected && ((mhz >= 5260u && mhz <= 5320u) || (mhz >= 5500u && mhz <= 5720u))) {
+                continue;
+            }
+            chans[nChans++] = mhz;
+        }
     }
 
     uint8_t *buf = s->payloadScratch;
@@ -2579,10 +2636,19 @@ static bool sendWmiStartScan(WifiWmiState *s, const uint8_t *ssid, uint8_t ssidL
                                   kWmiScanEvBssChan | kWmiScanEvForeignChan |
                                   kWmiScanEvDequeued | kWmiScanEvStartFailed |
                                   kWmiScanEvForeignChanExit;
-    cmd.common.dwellTimeActive = 40u;
-    cmd.common.dwellTimePassive = 120u;
-    cmd.common.minRestTime = 50u;
-    cmd.common.maxRestTime = 500u;
+    if (connected) {
+        cmd.common.dwellTimeActive = 25u;
+        cmd.common.dwellTimePassive = 60u;
+        cmd.common.minRestTime = 50u;
+        cmd.common.maxRestTime = 200u;
+        cmd.numProbes = 1u;
+    } else {
+        cmd.common.dwellTimeActive = 40u;
+        cmd.common.dwellTimePassive = 120u;
+        cmd.common.minRestTime = 50u;
+        cmd.common.maxRestTime = 500u;
+        cmd.numProbes = 2u;
+    }
     cmd.common.repeatProbeTime = 20u;
     cmd.common.probeSpacingTime = 5u;
     cmd.common.maxScanTime = 10000u;
@@ -2593,7 +2659,6 @@ static bool sendWmiStartScan(WifiWmiState *s, const uint8_t *ssid, uint8_t ssidL
     cmd.numChannels = nChans;
     cmd.numBssids = 1u;
     cmd.numSsids = numSsids;
-    cmd.numProbes = 2u;
     memcpy(p, &cmd, sizeof(cmd)); p += sizeof(cmd);
 
     p = putTlvHdr(p, kWmiTagArrayUint32, static_cast<uint16_t>(nChans * 4u));
@@ -2675,8 +2740,8 @@ static bool sendWmiPeerSetParam(WifiWmiState *s, const uint8_t bssid[6], uint32_
     return htcSendWmi(s, kWmiTlvPeerSetParamCmdId, buf, static_cast<uint32_t>(4u + sizeof(cmd)));
 }
 
-static bool sendWmiVdevStart(WifiWmiState *s, uint16_t freqMhz, uint32_t phyMode,
-                             uint16_t bcnInt) {
+static bool sendWmiVdevStart(WifiWmiState *s, uint16_t freqMhz, uint32_t bandCenterFreq1,
+                             uint32_t phyMode, uint16_t bcnInt) {
     uint8_t buf[160] = {};
     uint8_t *p = buf;
     p = putTlvHdr(p, kWmiTagVdevStartReqCmd, sizeof(WmiTlvVdevStartCmd));
@@ -2690,7 +2755,7 @@ static bool sendWmiVdevStart(WifiWmiState *s, uint16_t freqMhz, uint32_t phyMode
     p = putTlvHdr(p, kWmiTagChannel, sizeof(WmiChannel));
     WmiChannel ch = {};
     ch.mhz = freqMhz;
-    ch.bandCenterFreq1 = freqMhz;
+    ch.bandCenterFreq1 = bandCenterFreq1 ? bandCenterFreq1 : freqMhz;
     ch.flags = (phyMode & 0x3fu);
     ch.reginfo0 = (40u << 8) | (40u << 16);
     ch.reginfo1 = (40u << 8);
@@ -2759,6 +2824,13 @@ static bool sendWmiPeerAssoc(WifiWmiState *s, const ScanApEntry &ap, uint16_t ai
     zeroMem(buf, 256u);
     uint8_t *p = buf;
 
+    const bool isVht = ap.hasVht && ap.freqMhz >= 5000u &&
+                       (phyMode == kWmiPhyMode11AC_VHT20 ||
+                        phyMode == kWmiPhyMode11AC_VHT40 ||
+                        phyMode == kWmiPhyMode11AC_VHT80);
+    const bool isBw80 = isVht && (phyMode == kWmiPhyMode11AC_VHT80);
+    const bool isBw40 = isVht && (phyMode == kWmiPhyMode11AC_VHT40 || phyMode == kWmiPhyMode11AC_VHT80);
+
     p = putTlvHdr(p, kWmiTagPeerAssocCmd, sizeof(WmiTlvPeerAssocCmd));
     WmiTlvPeerAssocCmd cmd = {};
     memcpy(cmd.macAddr.addr, ap.bssid, 6u);
@@ -2766,18 +2838,32 @@ static bool sendWmiPeerAssoc(WifiWmiState *s, const ScanApEntry &ap, uint16_t ai
     cmd.newAssoc = 1u;
     cmd.assocId = aid;
     cmd.flags = kWmiPeerFlagAuth |
-                (ap.hasHt ? (kWmiPeerFlagQos | kWmiPeerFlagHt) : 0u) |
+                ((ap.hasHt || isVht) ? (kWmiPeerFlagQos | kWmiPeerFlagHt) : 0u) |
+                (isVht ? (kWmiPeerFlagVht | kWmiPeerFlagLdpc) : 0u) |
+                (isBw40 ? kWmiPeerFlag40Mhz : 0u) |
+                (isBw80 ? kWmiPeerFlag80Mhz : 0u) |
                 (isSecured ? kWmiPeerFlagNeedPtk4Way : 0u);
     cmd.caps = ap.caps;
     cmd.listenIntval = 1u;
-    if (ap.hasHt) {
-        cmd.htCaps = 0x0013u;  // WMI_HT_CAP_ENABLED | WMI_HT_CAP_HT20_SGI | (1u << 4)
+    if (ap.hasHt || isVht) {
+        cmd.htCaps = isBw40 ? 0x0853u : 0x0013u;  // ENABLED | HT20_SGI | RX_STBC | (LDPC | HT40_SGI)
         cmd.maxMpdu = 65535u;
         cmd.mpduDensity = 4u;
-        cmd.rateCaps = kWmiRcHtFlag | kWmiRcSgiFlag | ((nss >= 2u) ? kWmiRcDsFlag : 0u);
+        cmd.rateCaps = kWmiRcHtFlag | kWmiRcSgiFlag |
+                       (isBw40 ? kWmiRcCw40Flag : 0u) |
+                       ((nss >= 2u) ? kWmiRcDsFlag : 0u);
     }
     cmd.nss = nss;
-    cmd.vhtCaps = 0u;
+    if (isVht) {
+        // Intersect with WCN3990 2x2 VHT80 capabilities (7991B MPDU, RX LDPC, SGI80, TX/RX STBC, AMPDU exp 7)
+        constexpr uint32_t kStaVhtCaps = 0x038001b1u;
+        cmd.vhtCaps = ap.vhtCaps ? ap.vhtCaps : kStaVhtCaps;
+        const uint32_t ampduExp = (cmd.vhtCaps >> 23) & 7u;
+        const uint32_t vhtMaxMpdu = (1u << (13u + ampduExp)) - 1u;
+        if (vhtMaxMpdu > cmd.maxMpdu) cmd.maxMpdu = vhtMaxMpdu;
+    } else {
+        cmd.vhtCaps = 0u;
+    }
     cmd.phyMode = phyMode;
     cmd.numLegacyRates = numLegacy;
     cmd.numHtRates = numHt;
@@ -2792,6 +2878,14 @@ static bool sendWmiPeerAssoc(WifiWmiState *s, const ScanApEntry &ap, uint16_t ai
 
     p = putTlvHdr(p, kWmiTagVhtRateSet, sizeof(WmiVhtRateSet));
     WmiVhtRateSet vht = {0u, 0xffffu, 0u, 0xffffu};
+    if (isVht) {
+        const uint32_t mcsMap = (nss >= 2u) ? 0xfffau : 0xfffcu;
+        const uint32_t maxRate = (nss >= 2u) ? 780u : 390u;
+        vht.rxMaxRate = maxRate;
+        vht.rxMcsSet = mcsMap;
+        vht.txMaxRate = maxRate;
+        vht.txMcsSet = mcsMap;
+    }
     memcpy(p, &vht, sizeof(vht)); p += sizeof(vht);
 
     return htcSendWmi(s, kWmiTlvPeerAssocCmdId, buf, static_cast<uint32_t>(p - buf));
@@ -3001,9 +3095,55 @@ static int doConnect(WifiWmiState *s, const PendingConnectReq &req) {
     }
 
     const bool isSecured = (req.passLen > 0u);
-    const uint32_t phyMode = (target.freqMhz >= 5000u)
-                                 ? (target.hasHt ? kWmiPhyMode11NA_HT20 : kWmiPhyMode11A)
-                                 : (target.hasHt ? kWmiPhyMode11NG_HT20 : kWmiPhyMode11G);
+    const bool is2x2 = (s->numRfChains >= 2u);
+    uint32_t phyMode = (target.freqMhz >= 5000u)
+                           ? (target.hasHt ? kWmiPhyMode11NA_HT20 : kWmiPhyMode11A)
+                           : (target.hasHt ? kWmiPhyMode11NG_HT20 : kWmiPhyMode11G);
+    uint32_t bandCenterFreq1 = target.freqMhz;
+    uint8_t bwCode = NW_BW_20;
+    uint8_t nwPhyMode = target.hasHt ? NW_PHY_11N : (target.freqMhz >= 5000u ? NW_PHY_11A : NW_PHY_11G);
+    uint32_t txRate100k = target.hasHt ? (is2x2 ? 1444u : 722u) : 540u;
+    uint32_t mcs = target.hasHt ? 7u : 0u;
+
+    if (target.freqMhz >= 5000u && target.hasVht) {
+        bool vhtSelected = false;
+        if (target.hasVhtOp && target.vhtChanWidth >= 1u &&
+            target.vhtCenterSeg0 >= 36u && target.vhtCenterSeg0 <= 165u) {
+            const uint32_t cf1 = 5000u + static_cast<uint32_t>(target.vhtCenterSeg0) * 5u;
+            const uint32_t diff = (cf1 > target.freqMhz) ? (cf1 - target.freqMhz) : (target.freqMhz - cf1);
+            if ((diff == 10u || diff == 30u) && cf1 >= 5170u && cf1 <= 5835u) {
+                bandCenterFreq1 = cf1;
+                phyMode = kWmiPhyMode11AC_VHT80;
+                bwCode = NW_BW_80;
+                nwPhyMode = NW_PHY_11AC;
+                txRate100k = is2x2 ? 8667u : 4333u;
+                mcs = 9u;
+                vhtSelected = true;
+            }
+        }
+        if (!vhtSelected && (target.htSecChanOffset == 1u || target.htSecChanOffset == 3u)) {
+            const uint32_t cf1 = (target.htSecChanOffset == 1u)
+                                     ? (static_cast<uint32_t>(target.freqMhz) + 10u)
+                                     : (static_cast<uint32_t>(target.freqMhz) - 10u);
+            if (cf1 >= 5170u && cf1 <= 5835u) {
+                bandCenterFreq1 = cf1;
+                phyMode = kWmiPhyMode11AC_VHT40;
+                bwCode = NW_BW_40;
+                nwPhyMode = NW_PHY_11AC;
+                txRate100k = is2x2 ? 4000u : 2000u;
+                mcs = 9u;
+                vhtSelected = true;
+            }
+        }
+        if (!vhtSelected) {
+            bandCenterFreq1 = target.freqMhz;
+            phyMode = kWmiPhyMode11AC_VHT20;
+            bwCode = NW_BW_20;
+            nwPhyMode = NW_PHY_11AC;
+            txRate100k = is2x2 ? 1733u : 867u;
+            mcs = 8u;
+        }
+    }
 
     IOLockLock(s->apiLock);
     s->staState = NW_STA_AUTH;
@@ -3012,22 +3152,22 @@ static int doConnect(WifiWmiState *s, const PendingConnectReq &req) {
     s->assocSsidLen = target.ssidLen;
     s->assocFreqMhz = target.freqMhz;
     s->assocRssiDbm = target.rssiDbm;
-    s->assocIsQos = target.hasHt;
+    s->assocIsQos = target.hasHt || (nwPhyMode == NW_PHY_11AC);
     s->assocIsSecured = isSecured;
-    s->assocBwCode = NW_BW_20;
-    s->assocPhyMode = target.hasHt ? NW_PHY_11N : (target.freqMhz >= 5000u ? NW_PHY_11A : NW_PHY_11G);
-    s->assocTxRate100k = target.hasHt ? (s->numRfChains >= 2u ? 1444u : 722u) : 540u;
-    s->assocMcs = target.hasHt ? 7u : 0u;
+    s->assocBwCode = bwCode;
+    s->assocPhyMode = nwPhyMode;
+    s->assocTxRate100k = txRate100k;
+    s->assocMcs = mcs;
     IOLockUnlock(s->apiLock);
 
-    IOLog("NabuWifiWmi: connecting to \"%.*s\" (%02x:%02x:%02x:%02x:%02x:%02x) %uMHz rssi=%ddBm %s\n",
+    IOLog("NabuWifiWmi: connecting to \"%.*s\" (%02x:%02x:%02x:%02x:%02x:%02x) %uMHz cf1=%uMHz phy=%u rssi=%ddBm %s\n",
           target.ssidLen, reinterpret_cast<const char *>(target.ssid),
           target.bssid[0], target.bssid[1], target.bssid[2],
           target.bssid[3], target.bssid[4], target.bssid[5],
-          target.freqMhz, target.rssiDbm, isSecured ? "WPA2-PSK" : "Open");
+          target.freqMhz, bandCenterFreq1, phyMode, target.rssiDbm, isSecured ? "WPA2-PSK" : "Open");
 
     // 2. WMI_TLV_VDEV_START_REQUEST_CMDID FIRST -> wait for VDEV_START_RESP
-    if (!sendWmiVdevStart(s, target.freqMhz, phyMode, target.beaconInt)) {
+    if (!sendWmiVdevStart(s, target.freqMhz, bandCenterFreq1, phyMode, target.beaconInt)) {
         return NW_RES_FAILED;
     }
     {
@@ -3146,14 +3286,30 @@ static int doConnect(WifiWmiState *s, const PendingConnectReq &req) {
     if (target.hasHt) {
         uint8_t ht[28] = {};
         ht[0] = 45u; ht[1] = 26u;
-        wrLe16(ht + 2u, 0x002cu);  // SGI20 | RX STBC 1
-        ht[4] = 0x13u;             // Max A-MPDU 64K, spacing 4us
-        ht[5] = 0xffu;             // MCS 0..7
-        ht[6] = (s->numRfChains >= 2u) ? 0xffu : 0x00u;  // MCS 8..15 if 2x2
+        const uint16_t htCapInfo = (bwCode >= NW_BW_40) ? 0x016fu : 0x002cu;
+        wrLe16(ht + 2u, htCapInfo);  // SGI20 | SMPS dis | (LDPC | 40MHz | SGI40 | RX STBC 1)
+        ht[4] = 0x13u;               // Max A-MPDU 64K, spacing 4us
+        ht[5] = 0xffu;               // MCS 0..7
+        ht[6] = is2x2 ? 0xffu : 0x00u;  // MCS 8..15 if 2x2
         memcpy(q, ht, sizeof(ht)); q += sizeof(ht);
 
         static const uint8_t wmm[9] = {221u, 7u, 0x00u, 0x50u, 0xf2u, 0x02u, 0x00u, 0x01u, 0x00u};
         memcpy(q, wmm, sizeof(wmm)); q += sizeof(wmm);
+    }
+    // VHT Capabilities IE (14B: id=191, len=12) on 5 GHz if AP supports VHT
+    if (target.freqMhz >= 5000u && target.hasVht) {
+        uint8_t vhtIe[14] = {};
+        vhtIe[0] = 191u;
+        vhtIe[1] = 12u;
+        // Max MPDU 7991 (1), RX LDPC (1<<4), SGI80 (1<<5), TX STBC (1<<7), RX STBC 1 (1<<8), Max AMPDU exp 7 (7<<23)
+        wrLe32(vhtIe + 2u, 0x038001b1u);
+        const uint16_t mcsMap = is2x2 ? 0xfffau : 0xfffcu;  // 2x2 MCS 0-9 (or 1x1)
+        const uint16_t maxRate = is2x2 ? 780u : 390u;
+        wrLe16(vhtIe + 6u, mcsMap);   // Rx VHT-MCS Map
+        wrLe16(vhtIe + 8u, maxRate);  // Rx Highest Supported Long GI Data Rate
+        wrLe16(vhtIe + 10u, mcsMap);  // Tx VHT-MCS Map
+        wrLe16(vhtIe + 12u, maxRate); // Tx Highest Supported Long GI Data Rate
+        memcpy(q, vhtIe, sizeof(vhtIe)); q += sizeof(vhtIe);
     }
     const uint32_t assocLen = static_cast<uint32_t>(q - assoc);
 
@@ -3281,18 +3437,29 @@ static int doConnect(WifiWmiState *s, const PendingConnectReq &req) {
 static void drainHostTxQueue(WifiWmiState *s) {
     if (s->staState != NW_STA_UP) return;
     while (true) {
-        uint8_t frame[kTxMaxFrameBytes];
-        uint16_t frameLen = 0u;
         IOLockLock(s->apiLock);
-        if (s->txTail != s->txHead) {
-            const TxQueueSlot &slot = s->txQueue[s->txTail];
-            frameLen = slot.len;
-            memcpy(frame, slot.data, frameLen);
-            s->txTail = (s->txTail + 1u) & (kTxQueueDepth - 1u);
+        const bool empty = (s->txTail == s->txHead);
+        const uint32_t tail = s->txTail;
+        const uint16_t frameLen = empty ? 0u : s->txQueue[tail].len;
+        IOLockUnlock(s->apiLock);
+        if (empty) break;
+
+        if (!httTxHasFreeSlot(s)) {
+            serviceAllCes(s, true);
+            if (!httTxHasFreeSlot(s)) break;
+        }
+
+        if (frameLen > 0u) {
+            if (!httSendEthFrame(s, s->txQueue[tail].data, frameLen, /*noEncrypt=*/false)) {
+                break;
+            }
+        }
+
+        IOLockLock(s->apiLock);
+        if (s->txTail == tail && s->txTail != s->txHead) {
+            s->txTail = (tail + 1u) & (kTxQueueDepth - 1u);
         }
         IOLockUnlock(s->apiLock);
-        if (frameLen == 0u) break;
-        httSendEthFrame(s, frame, frameLen, /*noEncrypt=*/false);
     }
 }
 
@@ -3465,7 +3632,8 @@ static void wifiWmiThread(void *arg, wait_result_t) {
         // Wait briefly for CE interrupts or host wakeups
         bool hasWork = false;
         IOLockLock(s->apiLock);
-        hasWork = (s->txHead != s->txTail) || s->pendingGtkRekey || s->reqDisconnect || s->reqConnect.pending ||
+        const bool hasTxWork = (s->staState == NW_STA_UP) && (s->txHead != s->txTail) && httTxHasFreeSlot(s);
+        hasWork = hasTxWork || s->pendingGtkRekey || s->reqDisconnect || s->reqConnect.pending ||
                   (s->reqScan.pending && (!s->powerOn || (!s->scanInProgress && (s->staState == NW_STA_IDLE || s->staState == NW_STA_UP)))) ||
                   (s->reqPower >= 0);
         IOLockUnlock(s->apiLock);
@@ -3482,7 +3650,9 @@ extern "C" {
 
 void nabu_wifi_wake(void) {
     WifiWmiState *s = gWmi;
-    if (s) thread_wakeup(reinterpret_cast<event_t>(&s->pendingCeMask));
+    if (!s) return;
+    __atomic_fetch_or(&s->pendingCeMask, kHostWakeBit, __ATOMIC_RELEASE);
+    thread_wakeup(reinterpret_cast<event_t>(&s->pendingCeMask));
 }
 
 void nw_wifi_set_events(const struct nw_wifi_events *events) {
