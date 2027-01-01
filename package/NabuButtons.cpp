@@ -32,7 +32,6 @@ constexpr uint8_t kPonResinBit = 1u << 1;
 
 constexpr uint32_t kPollMs = 25u;
 constexpr uint64_t kPowerMinHoldMs = 420u;
-constexpr uint32_t kMaxEventLogs = 8u;
 
 // 1-byte Consumer Control (0x0C) report:
 //   Bit 0: Power (0x30)
@@ -168,7 +167,6 @@ void buttonsThread(void *, wait_result_t) {
     uint8_t lastReport = 0;
     bool pwrLatched = false;
     uint64_t pwrPressAtMs = 0;
-    uint32_t eventLogs = 0;
 
     for (;;) {
         bool pwrRaw = false;
@@ -205,14 +203,6 @@ void buttonsThread(void *, wait_result_t) {
             (volDown ? 0x04u : 0u));
 
         if (report != lastReport) {
-            if (eventLogs < kMaxEventLogs) {
-                IOLog("NabuButtons: report 0x%02x -> 0x%02x (pwr=%u vol+=%u vol-=%u)\n",
-                      lastReport, report,
-                      (report & 1u) ? 1u : 0u,
-                      (report & 2u) ? 1u : 0u,
-                      (report & 4u) ? 1u : 0u);
-                ++eventLogs;
-            }
             hid->sendReport(report);
             lastReport = report;
         }

@@ -1942,7 +1942,6 @@ static void modemThread(void *arg, wait_result_t) {
     // Event-driven service loop for SMP2P, GLINK, QRTR, PD-Mapper, TFTP, RMTFS, WLFW Stage 2, and WDOG.
     unsigned wifiEnable = 1u;
     PE_parse_boot_argn("nabu-wifi", &wifiEnable, sizeof(wifiEnable));
-    uint64_t lastSummaryMs = nowMs();
     for (;;) {
         const bool fastPoll = (gModem->txCount > 0) || !gModem->glink.version_agreed ||
                               (gModem->ipcrtr && !gModem->ipcrtr->up) || !gModem->qrtr.hello_received;
@@ -1982,23 +1981,6 @@ static void modemThread(void *arg, wait_result_t) {
                                                           gModem->wlfwPort, gModem->wlfwInst);
                 IOLog("NabuModem: WCN3990 Stage 2 finished ok=%u\n", gModem->wlfwStage2Ok ? 1u : 0u);
             }
-        }
-
-        const uint64_t t = nowMs();
-        if (t - lastSummaryMs >= 15000ULL) {
-            lastSummaryMs = t;
-            IOLog("NabuModem: status glink(ver=%u up=%u rx=%u tx=%u unk=%u) qrtr(hello=%u rnode=%u rsvcs=%u rx=%u tx=%u) tftp(rrq=%u hit=%u miss=%u) rmtfs(open=%u rw=%u) wlfw=%u wifi2=%u irqs(s=%u g=%u w=%u)\n",
-                  gModem->glink.version_agreed, (gModem->ipcrtr && gModem->ipcrtr->up) ? 1u : 0u,
-                  gModem->glink.rx_messages, gModem->glink.tx_messages, gModem->glink.unknown_opens,
-                  gModem->qrtr.hello_received, gModem->qrtr.remote_node, gModem->qrtr.remote_count,
-                  gModem->qrtr.rx_packets, gModem->qrtr.tx_packets,
-                  gModem->tftp.rrq_count, gModem->tftp.served_count, gModem->tftp.enoent_count,
-                  gModem->rmtfsOpenCount, gModem->rmtfsRwCount,
-                  gModem->wlfwFound ? 1u : 0u,
-                  gModem->wlfwStage2Ok ? 1u : 0u,
-                  __atomic_load_n(&gModem->smp2pIrqs, __ATOMIC_RELAXED),
-                  __atomic_load_n(&gModem->glinkIrqs, __ATOMIC_RELAXED),
-                  __atomic_load_n(&gModem->wdogIrqs, __ATOMIC_RELAXED));
         }
     }
 }

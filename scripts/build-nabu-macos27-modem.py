@@ -44,6 +44,7 @@ CPP_SOURCES = (
     'NabuModemPas.cpp',
     'NabuWifiWlfw.cpp',
     'NabuWifiWmi.cpp',
+    'WifiNet.cpp',
 )
 
 

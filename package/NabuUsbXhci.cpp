@@ -1231,76 +1231,12 @@ void worker(void *, wait_result_t) {
     IOLog("NabuUsb: xhci started USBCMD=0x%x USBSTS=0x%x PORTSC0=0x%x PORTSC1=0x%x ps=%u irqs=%u\n",
           usbcmd, usbsts, portsc0, portsc1, static_cast<unsigned int>(gHostController->getPowerState()), gUsbIrqCount);
 
-    // Lightweight periodic host-tree power keepalive & bounded change-driven monitor (every 15s, <= 24 lines)
-    const uint32_t rtsOff = gXhciRegs.va[0x18 / 4] & ~0x1fu;
-    const volatile uint32_t *ir0 = (rtsOff >= 0x20u && rtsOff + 0x60u <= kXhciWindowSize)
-                                       ? (gXhciRegs.va + (rtsOff + 0x20u) / 4)
-                                       : nullptr;
-    const volatile uint32_t *ir1 = ir0 ? (ir0 + 0x20u / 4) : nullptr;
-    const volatile uint32_t *cb = gSmmuRegs.va
-                                      ? (gSmmuRegs.va + nabu_usb::smmu::context_offset(gSmmuPages, gSmmuBank) / 4)
-                                      : nullptr;
-
-    uint32_t lastDevCount = 0;
-    uint32_t monTicks = 0;
-    uint32_t monLines = 0;
-    uint32_t prevCmd = 0xffffffffu, prevSts = 0xffffffffu;
-    uint32_t prevP0 = 0xffffffffu, prevP1 = 0xffffffffu;
-    uint32_t prevIrqs = 0xffffffffu, prevFsr = 0xffffffffu;
+    // Lightweight periodic host-tree power keepalive & Type-C DRP role monitor (silent in steady state)
     for (;;) {
         IOSleep(500);
         if (!gHostController || gHostController->isInactive()) break;
         if (gDrpActive) pollTypecDrp();
         if (!platformPowerTree()) walkHostTreePower(gHostController, 0);
-        OSDictionary *match = IOService::serviceMatching("IOUSBHostDevice");
-        OSIterator *devs = match ? IOService::getMatchingServices(match) : nullptr;
-        uint32_t count = 0;
-        uint32_t lastVid = 0, lastPid = 0;
-        while (OSObject *obj = devs ? devs->getNextObject() : nullptr) {
-            ++count;
-            if (IORegistryEntry *e = OSDynamicCast(IORegistryEntry, obj)) {
-                OSNumber *v = OSDynamicCast(OSNumber, e->getProperty("idVendor"));
-                OSNumber *p = OSDynamicCast(OSNumber, e->getProperty("idProduct"));
-                if (v && p) {
-                    lastVid = v->unsigned32BitValue();
-                    lastPid = p->unsigned32BitValue();
-                }
-            }
-        }
-        OSSafeReleaseNULL(devs);
-        OSSafeReleaseNULL(match);
-        if (count != lastDevCount) {
-            lastDevCount = count;
-            IOLog("NabuUsb: devices=%u last=%04x:%04x PORTSC0=0x%x PORTSC1=0x%x irqs=%u sec=%u/%u\n",
-                  count, lastVid, lastPid, op[0x400 / 4], op[0x410 / 4], gUsbIrqCount, gSecPolls, gSecProgress);
-        }
-        if (++monTicks >= 30u && monLines < 24u) {  // Every 15 seconds, bounded to 24 lines
-            monTicks = 0u;
-            const uint32_t curCmd = op[0];
-            const uint32_t curSts = op[1];
-            const uint32_t curP0 = op[0x400 / 4];
-            const uint32_t curP1 = op[0x410 / 4];
-            const uint32_t curIrqs = gUsbIrqCount;
-            const uint32_t curFsr = cb ? cb[kCbFsr / 4] : 0u;
-            const uint32_t curGfsr = gSmmuRegs.va ? gSmmuRegs.va[nabu_usb::smmu::kGfsr / 4] : 0u;
-            if (curCmd != prevCmd || curSts != prevSts || curP0 != prevP0 ||
-                curP1 != prevP1 || curIrqs != prevIrqs || curFsr != prevFsr) {
-                prevCmd = curCmd;
-                prevSts = curSts;
-                prevP0 = curP0;
-                prevP1 = curP1;
-                prevIrqs = curIrqs;
-                prevFsr = curFsr;
-                ++monLines;
-                const uint32_t iman0 = ir0 ? ir0[0] : 0u;
-                const uint32_t iman1 = ir1 ? ir1[0] : 0u;
-                const uint32_t irqEn = (gHostNub && gHostNub->isIrqEnabled()) ? 1u : 0u;
-                IOLog("NabuUsb: mon#%u cmd=0x%x sts=0x%x p0=0x%x p1=0x%x irqs=%u(en=%u) iman=%x/%x fsr=0x%x(g=0x%x) ps=%u dev=%u sec=%u/%u\n",
-                      monLines, curCmd, curSts, curP0, curP1, curIrqs, irqEn, iman0, iman1,
-                      curFsr, curGfsr, static_cast<unsigned int>(gHostController->getPowerState()),
-                      count, gSecPolls, gSecProgress);
-            }
-        }
     }
     thread_terminate(current_thread());
 }

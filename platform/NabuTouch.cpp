@@ -708,9 +708,9 @@ class NabuTouchHid : public IOHIDDevice {
     OSSafeReleaseNULL(buffer);
     nabu_touch_stats[4] = nabu_touch_stats[4] + 1;
     nabu_touch_stats[5] = static_cast<uint32_t>(result);
-    if (reportLogCount < 16) {
+    if (result != kIOReturnSuccess && reportLogCount < 4) {
       reportLogCount++;
-      TLOG("HID pointer report #%u btn=%u x=%u y=%u result=%#x drv=%d",
+      TLOG("HID pointer report err #%u btn=%u x=%u y=%u result=%#x drv=%d",
            reportLogCount, buttons, x, y, static_cast<unsigned>(result), eventDriverFound ? 1 : 0);
     }
   }
@@ -996,7 +996,7 @@ bool decode(const uint8_t *d, Frame &frame, bool &wdtPattern, unsigned logBudget
     if (id < 1 || id > static_cast<int>(kFingers) || (st != 1 && st != 2)) { continue; }
     int x = (p[1] << 4) | (p[3] >> 4), y = (p[2] << 4) | (p[3] & 0x0f);
     if (x > static_cast<int>(gXMax) || y > static_cast<int>(gYMax)) { continue; }
-    if (logBudget) { TLOG("finger id=%d st=%d x=%d y=%d w=%u p=%u", id, st, x, y, p[4], p[5]); }
+    (void)logBudget;
     int sx = gSwapXY ? y : x, sy = gSwapXY ? x : y;
     int mx = static_cast<int>(gSwapXY ? gYMax : gXMax), my = static_cast<int>(gSwapXY ? gXMax : gYMax);
     frame.ids[frame.count] = id;
@@ -1043,8 +1043,7 @@ void touchThread(void *, wait_result_t)
   uint8_t event[80];
   uint8_t last[80] = {};
   bool latchSeen = false;
-  unsigned wdtRun = 0, logBudget = 4, lastFingers = 0;
-  uint64_t nextStatus = deadlineUs(30000000);
+  unsigned wdtRun = 0, logBudget = 0, lastFingers = 0;
   for (;;) {
     hid->probeEventDriver();
     bool latched = irq.base && (irq.r(0xc) & 1);
@@ -1074,11 +1073,6 @@ void touchThread(void *, wait_result_t)
           if (!ntDownload(fw)) { TLOG("re-download failed; stopped"); return; }
         }
       }
-    }
-    if (mach_absolute_time() > nextStatus) {
-      TLOG("status reads=%u fingers=%u bad-sum=%u reports=%u last=%#x latch=%u", nabu_touch_stats[1],
-           nabu_touch_stats[2], nabu_touch_stats[3], nabu_touch_stats[4], nabu_touch_stats[5], nabu_touch_stats[6]);
-      nextStatus = deadlineUs(30000000);
     }
     IOSleep(8);
   }

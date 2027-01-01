@@ -15,6 +15,24 @@
 
 extern volatile int native_gpu_addon_stage __attribute__((weak_import));
 
+/* Kernel-only board boot arguments (overridden by explicit unixnu.toml args).
+ * Keeps unixnu.toml well under DarwinBoot's 1000-byte CommandLine limit so
+ * vmm-hide= and runtime overrides fit cleanly on the command line. */
+char PE_builtin_boot_args[] =
+    "sched_preemption_disable_debug_mode=0 "
+    "interrupt-masked-debug-mode=0 "
+    "validation_disables=0x11040 "
+    "offline-mobile-graphics-load=1 "
+    "offline-legacy-register=1 "
+    "offline-legacy-gop=1 "
+    "offline-legacy-unit-scale=2 "
+    "offline-legacy-pm=1 "
+    "offline-legacy-validate=1 "
+    "offline-legacy-transfer=1 "
+    "offline-legacy-cpu-present=1 "
+    "offline-legacy-phase=4 "
+    "offline-key-events=1";
+
 struct nabu_modem_fw {
     vnode_t vp;
     uint64_t size;

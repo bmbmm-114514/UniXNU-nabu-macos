@@ -220,7 +220,9 @@ def main():
     flags = [
         '-DXNU_TARGET_OS_OSX=1',
         f'-DNABU_ETHERNET_CONTROLLER_SIZE={eth_abi["instance_size"]}',
+        f'-DNABU_ETHERNET_INTERFACE_SIZE={eth_abi["interface_instance_size"]}',
         '-Wno-deprecated-anon-enum-enum-conversion',
+        '-Wno-missing-designated-field-initializers',
     ]
     cmd = build.compile_command(cpp_rec, src, obj, includes, flags)
     res = subprocess.run(cmd, cwd=cpp_rec['directory'], text=True,
@@ -230,52 +232,58 @@ def main():
         raise SystemExit(f'NabuEthernet.cpp failed:\n' + res.stdout[-6000:])
     target.check_object(obj.read_bytes(), 'NabuEthernet.cpp')
 
-    # Validate vtable against 26C5035r IOEthernetController slots & diversities
+    # Validate vtables against 26C5035r IOEthernetController and IOEthernetInterface slots & diversities
     slide = int(eth_abi['collection_slide'], 16)
     eth_raw = obj.read_bytes()
     eth_found = object_symbols(eth_raw)
     eth_pure = int(eth_abi['pure_target'], 16)
     eth_slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi['slots']]
+    interface_slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi['interface_slots']]
     eth_bindings = {n: int(v, 16) + slide for n, v in eth_abi['bindings'].items()}
     family = tuple(f'{len(c)}{c}' for c in (
         'IONetworkController', 'IOEthernetController', 'IONetworkMedium',
         'IONetworkInterface', 'IOEthernetInterface', 'IOOutputQueue',
     ))
     eth_used = {n for n, _, k in eth_found if k == 1 and any(c in n for c in family)}
+    base_slots = eth_abi.get('base_slots', 272)
+
+    def check_family_vtable(cls, base, slots):
+        vt = f'__ZTV{len(cls)}{cls}'
+        own = (f'__ZN{len(cls)}{cls}', f'__ZNK{len(cls)}{cls}')
+        entries = object_vtable(eth_raw, eth_found, vt, len(slots) + 1)
+        require(all(entries[:len(slots)]) and not entries[len(slots)],
+                f'{vt}: expected exactly {len(slots)} {base} entries')
+        override_slot = {}
+        for i, (name, word) in enumerate(entries[:len(slots)]):
+            require((word >> 63) and ((word >> 48) & 1) and (((word >> 49) & 3) == 0) and
+                    (((word >> 32) & 0xffff) == slots[i][1]),
+                    f'{vt} slot {i} ({name}) diversity mismatch (expected {slots[i][1]:#x})')
+            if name.startswith(own):
+                prefix = own[0] if name.startswith(own[0]) else own[1]
+                override_slot[name[len(prefix):]] = i
+            elif any(c in name for c in family):
+                require(slots[i][0] != eth_pure, f'{vt} slot {i} ({name}): abstract slot unimplemented')
+                require(eth_bindings.setdefault(name, slots[i][0] + slide) == slots[i][0] + slide,
+                        f'{vt} slot {i} ({name}): original address mismatch')
+            else:
+                require(i < base_slots, f'{vt} slot {i} ({name}) outside IOService slots ({base_slots})')
+
+        for name in sorted(eth_used - set(eth_bindings)):
+            tail = next((name[len(q):] for q in (f'__ZN{len(base)}{base}', f'__ZNK{len(base)}{base}')
+                         if name.startswith(q)), None)
+            if tail in override_slot:
+                eth_bindings[name] = slots[override_slot[tail]][0] + slide
+
+        eth_used.update(
+            e[0] for e in entries[:len(slots)]
+            if not e[0].startswith(own) and any(c in e[0] for c in family)
+        )
+        return vt
 
     cls = 'NabuEthernet'
     base = 'IOEthernetController'
-    base_slots = 272  # IOService vtable slot count on macOS 27.3 (26C5035r)
-    vt = f'__ZTV{len(cls)}{cls}'
-    own = (f'__ZN{len(cls)}{cls}', f'__ZNK{len(cls)}{cls}')
-    entries = object_vtable(eth_raw, eth_found, vt, len(eth_slots) + 1)
-    require(all(entries[:len(eth_slots)]) and not entries[len(eth_slots)],
-            f'{vt}: expected exactly {len(eth_slots)} {base} entries')
-    override_slot = {}
-    for i, (name, word) in enumerate(entries[:len(eth_slots)]):
-        require((word >> 63) and ((word >> 48) & 1) and (((word >> 49) & 3) == 0) and
-                (((word >> 32) & 0xffff) == eth_slots[i][1]),
-                f'{vt} slot {i} ({name}) diversity mismatch (expected {eth_slots[i][1]:#x})')
-        if name.startswith(own):
-            prefix = own[0] if name.startswith(own[0]) else own[1]
-            override_slot[name[len(prefix):]] = i
-        elif any(c in name for c in family):
-            require(eth_slots[i][0] != eth_pure, f'{vt} slot {i} ({name}): abstract slot unimplemented')
-            require(eth_bindings.setdefault(name, eth_slots[i][0] + slide) == eth_slots[i][0] + slide,
-                    f'{vt} slot {i} ({name}): original address mismatch')
-        else:
-            require(i < base_slots, f'{vt} slot {i} ({name}) outside IOService slots ({base_slots})')
-
-    for name in sorted(eth_used - set(eth_bindings)):
-        tail = next((name[len(q):] for q in (f'__ZN{len(base)}{base}', f'__ZNK{len(base)}{base}')
-                     if name.startswith(q)), None)
-        if tail in override_slot:
-            eth_bindings[name] = eth_slots[override_slot[tail]][0] + slide
-
-    eth_used.update(
-        e[0] for e in entries[:len(eth_slots)]
-        if not e[0].startswith(own) and any(c in e[0] for c in family)
-    )
+    vt = check_family_vtable('NabuEthernet', 'IOEthernetController', eth_slots)
+    iface_vt = check_family_vtable('NabuWifiInterface', 'IOEthernetInterface', interface_slots)
     unbound = sorted(eth_used - set(eth_bindings))
     require(not unbound, f'Unbound IONetworkingFamily imports: {unbound}')
 
@@ -316,6 +324,8 @@ def main():
         'base_class': base,
         'vtable': vt,
         'vtable_slots': len(eth_slots),
+        'interface_vtable': iface_vt,
+        'interface_vtable_slots': len(interface_slots),
         'bindings_count': len(eth_used),
         'objcopy': objcopy or 'asm-fallback',
         'archive': str(archive),
@@ -324,7 +334,8 @@ def main():
     }
     (out / 'build-report.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
     print(f'nabu-macos27-ethernet: built {archive} ({archive.stat().st_size} bytes, '
-          f'{len(eth_used)} original bindings, {vt} matches {len(eth_slots)} diversities)', flush=True)
+          f'{len(eth_used)} original bindings, {vt} matches {len(eth_slots)} diversities, '
+          f'{iface_vt} matches {len(interface_slots)})', flush=True)
 
 
 if __name__ == '__main__':

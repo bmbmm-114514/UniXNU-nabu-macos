@@ -143,7 +143,7 @@ IOReturn NabuGpuScanout::present(NativeAdrenoRing *ring,const NativeAdrenoRingCl
         const uint64_t us=clock->now_us(clock->cookie)-begin;
         ++nabu_gpu_copy_frames; nabu_gpu_copy_bytes+=staging_.bytes(); nabu_gpu_copy_us+=us;
         if(us>nabu_gpu_copy_max_us) nabu_gpu_copy_max_us=us;
-        if(nabu_gpu_copy_frames==1 || !(nabu_gpu_copy_frames&255))
+        if(nabu_gpu_copy_frames==1)
             IOLog("NabuGPU: scanout-copied frames=%llu bytes=%llu us=%llu max-us=%llu fence=%u/%u\n",
                 nabu_gpu_copy_frames,nabu_gpu_copy_bytes,nabu_gpu_copy_us,nabu_gpu_copy_max_us,
                 ring->lastSubmitted(),ring->completedFence());

@@ -10,6 +10,13 @@
     model = "Xiaomi Pad 5";
     compatible = "xiaomi,nabu", "qcom,sm8150";
 
+    // Export the radio before launchd evaluates wifid/airportd's device-tree condition.
+    wlan {
+        compatible = "qcom,wcn3990";
+        unixnu,adt-name = "wlan";
+        status = "okay";
+    };
+
     memory@c0000000 {
         device_type = "memory";
         reg = <0 0xc0000000 0x2 0xc0000000>;
