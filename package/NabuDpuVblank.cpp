@@ -337,10 +337,19 @@ struct NabuDpu5FlipState {
     uint32_t                   iova[kFlipBufCount];
     uint64_t                   bufBytes;
     int                        front;
+    int                        latchedBuf;
+    uint64_t                   lastCommitFrame;
     uint64_t                   flipCount;
 };
 
 static NabuDpu5FlipState gFlip = {};
+
+static uint64_t currentDpuFrameCount() {
+    if (gMmio.mdpVa && gVblank.intfBase) {
+        return static_cast<uint64_t>(rd32(gMmio.mdpVa, gVblank.intfBase + kIntfFrameCount));
+    }
+    return __atomic_load_n(&gVblank.irqCount, __ATOMIC_ACQUIRE);
+}
 
 static bool ctlReferencesSspp(uintptr_t mdpVa, uint32_t ctlBase, const SsppSpec &spec) {
     // 1. Check CTL_FETCH_PIPE_ACTIVE (+0xFC) on DPU 5.0+
@@ -387,6 +396,27 @@ static void freeFlipBuffers() {
         gFlip.iova[i] = 0;
     }
     gFlip.bufBytes = 0;
+}
+
+static bool anyCtlFlushPending() {
+    if (!gMmio.mdpVa) return false;
+    for (uint32_t c = 0; c < gFlip.ctlCount; ++c) {
+        if ((rd32(gMmio.mdpVa, gFlip.ctls[c].base + kCtlFlush) & gFlip.ctls[c].flushMask) != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void waitCtlFlushClear() {
+    if (!anyCtlFlushPending()) return;
+    // Wait up to one 120 Hz VBlank (~8.33 ms + margin) for hardware to latch the prior
+    // CTL_FLUSH so we never overwrite SSPP_SRC0_ADDR while CTL_FLUSH is armed (which
+    // would split dual-SSPP left/right halves across two different buffers on a VSYNC edge).
+    for (unsigned i = 0; i < 190u; ++i) {
+        IODelay(50);
+        if (!anyCtlFlushPending()) return;
+    }
 }
 
 static void writePipesAndFlush(uint32_t baseIova, bool useOrig) {
@@ -618,6 +648,8 @@ extern "C" bool nabu_dpu5_flip_init(uint64_t gopBase, uint64_t gopBytes, uint64_
 
     gFlip.bufBytes = bufBytes;
     gFlip.front = static_cast<int>(kFlipBufCount - 1u); // first acquire returns 0, then 1, then 2
+    gFlip.latchedBuf = -1;
+    gFlip.lastCommitFrame = 0;
     gFlip.flipCount = 0;
     gFlip.faulted = false;
     gFlip.failCode = 0u;
@@ -637,7 +669,15 @@ extern "C" int nabu_dpu5_flip_acquire(volatile void **outVa, uint64_t *outBytes)
         }
     }
     if (!gFlip.ready || gFlip.faulted) return -1;
-    const int back = (gFlip.front + 1) % static_cast<int>(kFlipBufCount);
+    const uint64_t curFrame = currentDpuFrameCount();
+    if (gFlip.flipCount > 0ull && curFrame != gFlip.lastCommitFrame) {
+        gFlip.latchedBuf = gFlip.front;
+    }
+    int back = (gFlip.front + 1) % static_cast<int>(kFlipBufCount);
+    // Never hand back the buffer DPU is still actively scanning out within the same VBlank.
+    if (gFlip.latchedBuf >= 0 && back == gFlip.latchedBuf && gFlip.front != gFlip.latchedBuf) {
+        back = (gFlip.front + 2) % static_cast<int>(kFlipBufCount);
+    }
     if (!gFlip.bufVa[back] || !gFlip.iova[back]) return -1;
     if (outVa) *outVa = gFlip.bufVa[back];
     if (outBytes) *outBytes = gFlip.bufBytes;
@@ -652,8 +692,16 @@ extern "C" bool nabu_dpu5_flip_commit(int bufIndex) {
         __asm__ volatile("dsb sy" ::: "memory");
     }
 
+    // Ensure prior dual-SSPP CTL_FLUSH has cleanly latched at VSYNC before updating SSPP_SRC0_ADDR.
+    waitCtlFlushClear();
+
+    const uint64_t curFrame = currentDpuFrameCount();
+    if (gFlip.flipCount > 0ull && (curFrame != gFlip.lastCommitFrame || !anyCtlFlushPending())) {
+        gFlip.latchedBuf = gFlip.front;
+    }
     writePipesAndFlush(gFlip.iova[bufIndex], false);
     gFlip.front = bufIndex;
+    gFlip.lastCommitFrame = curFrame;
     const uint64_t n = ++gFlip.flipCount;
     if (n == 1ull && gVblank.enabled && !__atomic_load_n(&gVblank.armed, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&gVblank.faulted, __ATOMIC_ACQUIRE)) {
@@ -688,6 +736,13 @@ extern "C" void nabu_dpu5_flip_revert(void) {
         writePipesAndFlush(0u, true);
     }
     gFlip.ready = false;
+}
+
+extern "C" IOBufferMemoryDescriptor *nabu_dpu5_flip_get_desc(int bufIndex) {
+    if (!gFlip.ready || gFlip.faulted || bufIndex < 0 || bufIndex >= static_cast<int>(kFlipBufCount)) {
+        return nullptr;
+    }
+    return gFlip.bufDesc[bufIndex];
 }
 
 extern "C" void nabu_dpu5_format_status(char *buf, size_t bufLen) {

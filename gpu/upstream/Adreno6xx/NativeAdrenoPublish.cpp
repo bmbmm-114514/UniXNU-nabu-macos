@@ -2008,6 +2008,73 @@ extern "C" IOReturn native_adreno_surface_profile_capture(IOMemoryDescriptor *me
     return kIOReturnSuccess;
 }
 
+extern "C" IOReturn nabu_gpu_rotate_blit_locked(
+    NativeAdrenoVm *vm, NativeAdrenoRing *ring, NativeAdrenoSubmit *submit,
+    IOLock *lock, uint32_t *completionEvent, uint32_t output_bits,
+    IOReturn (*pollLocked)(uint32_t fence),
+    IOMemoryDescriptor *srcMem, uint32_t srcStride, uint32_t srcW, uint32_t srcH,
+    int dstBufIdx, uint32_t dstStride, uint64_t *outBlitUs) __attribute__((weak_import));
+
+extern "C" IOReturn nabu_gpu_rotate_blit_async_locked(
+    NativeAdrenoVm *vm, NativeAdrenoRing *ring, NativeAdrenoSubmit *submit,
+    IOLock *lock, uint32_t *completionEvent, uint32_t output_bits,
+    IOReturn (*pollLocked)(uint32_t fence),
+    IOMemoryDescriptor *srcMem, uint32_t srcStride, uint32_t srcW, uint32_t srcH,
+    int dstBufIdx, uint32_t dstStride,
+    void (*callback)(void *ctx, IOReturn status, int dstBufIdx, uint64_t blitUs),
+    void *callbackCtx) __attribute__((weak_import));
+
+extern "C" IOReturn native_adreno_rotate_blit(
+    IOMemoryDescriptor *srcMem, uint32_t srcStride, uint32_t srcW, uint32_t srcH,
+    int dstBufIdx, uint32_t dstStride, uint64_t *outBlitUs)
+{
+    if (outBlitUs) {
+        *outBlitUs = 0;
+    }
+    if (!&nabu_gpu_rotate_blit_locked) {
+        return kIOReturnUnsupported;
+    }
+    if (!g.published || g.failed || !g.lock || !g.vm || !g.ring || !g.submit) {
+        return kIOReturnNotReady;
+    }
+    IOLockLock(g.lock);
+    if (g.failed || g.vm->poisoned() || g.submit->poisoned() || g.ring->poisoned()) {
+        IOLockUnlock(g.lock);
+        return kIOReturnIOError;
+    }
+    const IOReturn status = nabu_gpu_rotate_blit_locked(
+        g.vm, g.ring, g.submit, g.lock, &g.completionEvent, g.output_bits,
+        pollSurfaceProducerLocked,
+        srcMem, srcStride, srcW, srcH, dstBufIdx, dstStride, outBlitUs);
+    IOLockUnlock(g.lock);
+    return status;
+}
+
+extern "C" IOReturn native_adreno_rotate_blit_async(
+    IOMemoryDescriptor *srcMem, uint32_t srcStride, uint32_t srcW, uint32_t srcH,
+    int dstBufIdx, uint32_t dstStride,
+    void (*callback)(void *ctx, IOReturn status, int dstBufIdx, uint64_t blitUs),
+    void *callbackCtx)
+{
+    if (!&nabu_gpu_rotate_blit_async_locked) {
+        return kIOReturnUnsupported;
+    }
+    if (!g.published || g.failed || !g.lock || !g.vm || !g.ring || !g.submit) {
+        return kIOReturnNotReady;
+    }
+    IOLockLock(g.lock);
+    if (g.failed || g.vm->poisoned() || g.submit->poisoned() || g.ring->poisoned()) {
+        IOLockUnlock(g.lock);
+        return kIOReturnIOError;
+    }
+    const IOReturn status = nabu_gpu_rotate_blit_async_locked(
+        g.vm, g.ring, g.submit, g.lock, &g.completionEvent, g.output_bits,
+        pollSurfaceProducerLocked,
+        srcMem, srcStride, srcW, srcH, dstBufIdx, dstStride, callback, callbackCtx);
+    IOLockUnlock(g.lock);
+    return status;
+}
+
 extern "C" IOReturn native_adreno_wait_surface_producer(uint32_t timeout_us,
     uint32_t *captured_fence)
 {

@@ -141,6 +141,7 @@ public:
         const NativeAdrenoSubmitResource *,size_t,uint32_t,uint32_t *);
     IOReturn completion(uint64_t) const;
     bool capacity() const;
+    bool hasUnissuedJobs() const;
     bool rangeOutstanding(uint32_t, uint32_t) const;
     void closeOwner(uint32_t);
     void fault(IOReturn, bool dmaStopped);
