@@ -238,7 +238,7 @@ index 51ab98c..814ce0d 100644
  	retab
  #else
  	ret
-@@ -2931,3 +2970,1050 @@ Lpanic_lockdown_record_debug_data_done:
+@@ -2931,3 +2970,1054 @@ Lpanic_lockdown_record_debug_data_done:
  //#include	"globals_asm.h"
  
  /* vim: set ts=4: */
@@ -858,9 +858,13 @@ index 51ab98c..814ce0d 100644
 +	cmp		w12, #31
 +	b.ne	Lsw_pac_el0_chk_bra
 +1:
-+	/* Do NOT patch XPACI (0x10) / XPACD (0x11) to NOP: preserve TBI/tag strip */
++	/* Only patch PAC* (op in 0x00..0x03, 0x08..0x0B) to NOP.
++	 * Keep AUT* (bit 2 set) and XPAC* (op >= 0x10) on the fast register-only
++	 * strip emulation path so arm64e `aut* + xpac* + cmp + brk #0xc47x`
++	 * sequences never mismatch on tagged/high8 pointers. */
 +	cmp		w11, #0x0F
 +	b.hi	10f
++	tbnz	w11, #2, 10f
 +	movz	w15, #0xD503, lsl #16
 +	movk	w15, #0x201F					// NOP
 +	bl		Lsw_pac_el0_try_patch
@@ -1549,8 +1553,8 @@ index c61d7c2..bd5807d 100644
 +		uint32_t insn = instr;
 +		bool handled = false;
 +
-+#define SW_PAC_CANON_INST(v) (((v) & (1ULL << 55)) ? ((v) | 0xFF00000000000000ULL) : ((v) & 0x00FFFFFFFFFFFFFFULL))
-+#define SW_PAC_CANON_DATA(v) (((v) & (1ULL << 55)) ? ((v) | 0xFF00000000000000ULL) : ((v) & 0xFF00FFFFFFFFFFFFULL))
++#define SW_PAC_CANON_INST(v) (((v) & (1ULL << 55)) ? ((v) | 0xFF00000000000000ULL) : ((v) & 0x00007FFFFFFFFFFFULL))
++#define SW_PAC_CANON_DATA(v) (((v) & (1ULL << 55)) ? ((v) | 0xFF00000000000000ULL) : ((v) & 0xFF007FFFFFFFFFFFULL))
 +#define SW_PAC_GET(r, sp_ok) ((r) == 31 ? ((sp_ok) ? ss64->sp : 0ULL) : ((r) == 29 ? ss64->fp : ((r) == 30 ? ss64->lr : ss64->x[(r)])))
 +#define SW_PAC_SET(r, val, sp_ok) do { \
 +	uint64_t _v = (val); \

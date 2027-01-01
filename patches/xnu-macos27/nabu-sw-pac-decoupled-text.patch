@@ -19,7 +19,15 @@ arm82_sw_pac_patch_active is set.
 
 --- a/osfmk/vm/vm_shared_region.c
 +++ b/osfmk/vm/vm_shared_region.c
-@@ -1830,20 +1830,53 @@
+@@ -55,6 +55,7 @@
+ 
+ #include <mach/mach_vm.h>
+ #include <mach/machine.h>
++#include <mach/memory_object.h>
+ 
+ #include <vm/vm_map_internal.h>
+ #include <vm/vm_map_lock_internal.h>
+@@ -1830,20 +1831,78 @@
  						VM_INHERIT_DEFAULT);
  				}
  			} else {
@@ -39,6 +47,31 @@ arm82_sw_pac_patch_active is set.
 +						NULL,
 +						0);
 +					if (text_pager != MEMORY_OBJECT_NULL) {
++						/*
++						 * Pin the backing vnode via memory_object_map() -> vnode_pager_map()
++						 * -> ubc_map() so the vnode recycler cannot reclaim file_object's
++						 * vnode and NULL out file_object->pager (VM_OBJECT_DESTROY_RECLAIM).
++						 * Teardown is automatic when vm_object_deallocate(file_object)
++						 * drops ref_count 2 -> 1 and calls memory_object_last_unmap().
++						 */
++						vm_object_lock(file_object);
++						memory_object_t file_pager = file_object->pager;
++						if (file_object->named && file_pager != MEMORY_OBJECT_NULL) {
++							assert(file_object->pager_ready);
++							vm_object_mapping_wait(file_object, THREAD_UNINT);
++							file_pager = file_object->pager;
++							if (file_object->named && file_pager != MEMORY_OBJECT_NULL) {
++								vm_object_mapping_begin(file_object);
++								vm_object_unlock(file_object);
++								kern_return_t map_kr = memory_object_map(
++									file_pager,
++									mappings[i].sms_init_prot & (VM_PROT_READ | VM_PROT_EXECUTE));
++								assert(map_kr == KERN_SUCCESS);
++								vm_object_lock(file_object);
++								vm_object_mapping_end(file_object);
++							}
++						}
++						vm_object_unlock(file_object);
 +#if CONFIG_SECLUDED_MEMORY
 +						if (primary_system_shared_region == NULL ||
 +						    primary_system_shared_region == shared_region ||
