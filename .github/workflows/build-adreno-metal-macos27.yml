@@ -270,6 +270,18 @@ jobs:
                   print('mesa-turnip-a640-trace-guard.patch already applied upstream; skipping', flush=True)
               else:
                   print('mesa-turnip-a640-trace-guard.patch not applicable on current Mesa (Adreno740 provides NativeAdrenoTrace.h); skipping', flush=True)
+
+          # Apply nabu Turnip OOM reclaim patch (reap/flush/wait_idle on IOVA/BO OOM) and register it.
+          oom_patch = device / 'patches/mesa-turnip-oom-reclaim.patch'
+          if not oom_patch.is_file():
+              raise SystemExit(f'Missing nabu Mesa OOM reclaim patch: {oom_patch}')
+          subprocess.run(['git', '-C', str(work), 'apply', '--check', str(oom_patch)], check=True)
+          subprocess.run(['git', '-C', str(work), 'apply', str(oom_patch)], check=True)
+          oom_dest_rel = 'patches/mesa/mesa-turnip-oom-reclaim.patch'
+          shutil.copyfile(oom_patch, root / oom_dest_rel)
+          pins['patches'].append(oom_dest_rel)
+          pins_path.write_text(json.dumps(pins, indent=2) + '\n')
+          print(f'Applied and registered {oom_dest_rel}', flush=True)
           PY
 
       - name: Fetch pinned metal2vulkan source
@@ -302,6 +314,9 @@ jobs:
           # log status clearly without mutating the submodule.
           for p in "$DEVICE_DIR"/patches/adrenometal-*.patch; do
             name=$(basename "$p")
+            if [ "$name" = "adrenometal-nabu-oom-reclaim.patch" ]; then
+              continue
+            fi
             if git apply --check "$p" >/dev/null 2>&1; then
               echo "::notice::$name applies cleanly (NOT applied automatically)"
             elif git apply --reverse --check "$p" >/dev/null 2>&1; then
@@ -310,6 +325,16 @@ jobs:
               echo "$name: skipped (drifted/superseded against AdrenoMetal $(git rev-parse --short HEAD))"
             fi
           done
+
+      - name: Apply nabu AdrenoMetal OOM reclaim patch
+        working-directory: ${{ env.UNIXNU_DIR }}/drivers/AdrenoMetal
+        run: |
+          set -euo pipefail
+          patch="$DEVICE_DIR/patches/adrenometal-nabu-oom-reclaim.patch"
+          test -f "$patch" || { echo "::error::Missing $patch"; exit 1; }
+          git apply --check "$patch"
+          git apply "$patch"
+          git diff --stat
 
       - name: Build Turnip (darwin KMD, macos27 arm64e)
         working-directory: ${{ env.UNIXNU_DIR }}
