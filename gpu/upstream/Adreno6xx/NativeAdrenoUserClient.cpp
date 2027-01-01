@@ -38,6 +38,16 @@ bool NativeAdrenoUserClient::ownedCoherent() const
     }
     return native_adreno_owned_coherent!=0 && vm_ && vm_->cachedCoherentImports();
 }
+static bool fbCoherentEnabled()
+{
+    static int8_t cached=-1;
+    if(cached<0) {
+        uint32_t on=1;
+        PE_parse_boot_argn("nabu-fb-coherent",&on,sizeof(on));
+        cached=(on!=0)?1:0;
+    }
+    return cached!=0;
+}
 /* BoImport record: [0] calls, [1] refused, [2..5] last refusal (status, stage, bytes, address), [6..9] first refusal. Stages 1..3 are this file's
  * checks, 10..19 NativeAdrenoMemory::importTask's. */
 extern "C" {volatile uint64_t native_adreno_import_diag[10];}
@@ -426,15 +436,20 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
         }
     }
     /* The platform and backing choose coherence. Cached imports map WB/WA;
-     * owned BOs under gpu-owned-coherent=1 map Normal WB + Inner Shareable (SH=3)
-     * to match their CPU kIOMapCopybackCache view and Adreno740's IO-coherent ABI. */
+     * owned BOs and CPU-cached imported BOs (e.g. display IOSurfaces) under
+     * gpu-owned-coherent=1 (unless nabu-fb-coherent=0) map Normal WB + Inner
+     * Shareable (SH=3) to match their CPU kIOMapCopybackCache view and
+     * hardware IO-coherency on SM8150 Adreno 640. */
     const bool coherent=vm_->cachedCoherentImports() && entry->memory.cpuCacheCoherent();
     if(request->writeback && !coherent) {
         return kIOReturnUnsupported;
     }
     const bool owned_coherent_map=!entry->memory.imported() && ownedCoherent();
-    const unsigned map_writeback=owned_coherent_map?1u:(request->writeback?1u:0u);
-    const unsigned map_shareability=owned_coherent_map?3u:request->shareability;
+    const bool import_coherent_map=entry->memory.imported() && !require_uncached &&
+        coherent && ownedCoherent() && fbCoherentEnabled();
+    const bool coherent_map=owned_coherent_map || import_coherent_map;
+    const unsigned map_writeback=coherent_map?1u:(request->writeback?1u:0u);
+    const unsigned map_shareability=coherent_map?3u:request->shareability;
     NativeAdrenoScheduler *scheduler=submit_->scheduler();
     const IOReturn completed=scheduler?scheduler->advance():submit_->retireCompleted();
     if(completed) {

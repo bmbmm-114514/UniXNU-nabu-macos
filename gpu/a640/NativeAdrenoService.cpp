@@ -55,6 +55,7 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *,NativeAdrenoSubmit *,
 extern "C" void native_adreno_fault(void);
 extern "C" void native_adreno_dma_stopped(void);
 extern "C" void native_adreno_gpu_interrupt(bool failed);
+extern "C" volatile uint32_t nabu_gpu_hw_irq_mode;
 extern "C" int native_adreno_progress(uint32_t *,uint32_t *);
 /* Fixed diagnostic layouts exported by the pinned NativeAdrenoPublish.cpp.
  * The observation regression checks the complete field layout at both sites. */
@@ -375,6 +376,8 @@ class A640State final {
     bool irqAttached_=false;
     bool hardwareIrqEnabled_=false;
     uint32_t hardwareIrqFailed_=0;
+    uint32_t irqSpurious_=0;
+    bool busy_=false;
     unsigned gpuSlots_[4]{},gmuSlots_[2]{};
 
     static int read(void *,uint32_t,uint32_t,uint32_t *);
@@ -404,6 +407,7 @@ class A640State final {
 public:
     IOReturn start();
     void poll();
+    bool busy() const { return __atomic_load_n(&busy_,__ATOMIC_ACQUIRE); }
     void dump() const;
 };
 
@@ -628,6 +632,13 @@ void A640State::gpuInterrupt(void *cookie)
     A640State *self=static_cast<A640State *>(cookie);
     NativeAdrenoIrqResult result{};
     const IOReturn status=self->irq_.handle(&result);
+    if(!status && result.status==0) {
+        if(__atomic_fetch_add(&self->irqSpurious_,1u,__ATOMIC_RELAXED)>50000u) {
+            native_adreno_smmu_disable_irq(self->resources_.gpuInterrupt);
+        }
+        return;
+    }
+    __atomic_store_n(&self->irqSpurious_,0u,__ATOMIC_RELAXED);
     native_adreno_a6xx_stats[11]=result.status;
     native_adreno_a6xx_stats[12]=result.cp_status;
     native_adreno_a6xx_stats[13]=result.protect_status;
@@ -1332,6 +1343,7 @@ void A640State::poll()
 #if defined(NABU_GPU_METAL) && NABU_GPU_METAL
     uint32_t submitted=0,completed=0;
     const int progress=native_adreno_progress(&submitted,&completed);
+    __atomic_store_n(&busy_,submitted!=completed,__ATOMIC_RELEASE);
     const uint64_t current=now(nullptr);
     observation_.sample(current,submitted,completed,progress);
     if(completed!=watchedFence_ || submitted==completed) {
@@ -1439,7 +1451,8 @@ void hardwareWorker(void *,wait_result_t)
         return;
     }
     for(;;) {
-        IOSleep(10);
+        const bool hwIrq=__atomic_load_n(&nabu_gpu_hw_irq_mode,__ATOMIC_ACQUIRE)!=0u;
+        IOSleep((!hwIrq && state->busy()) ? 1 : 10);
         state->poll();
     }
 }

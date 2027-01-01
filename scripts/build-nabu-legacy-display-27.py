@@ -397,6 +397,9 @@ public:
     cpufreq_src = DEVICE / 'package/NabuCpuFreq.cpp'
     compile_cpp(cpufreq_src, OUT / 'NabuCpuFreq.o')
 
+    dpu_vblank_src = DEVICE / 'package/NabuDpuVblank.cpp'
+    compile_cpp(dpu_vblank_src, OUT / 'NabuDpuVblank.o')
+
     ks_probe_src = DEVICE / 'package/NabuKeyStoreProbe27.cpp'
     compile_cpp(ks_probe_src, OUT / 'NabuKeyStoreProbe27.o', ('-I', str(DEVICE / 'package'), '-I', str(ROOT / 'drivers/AppleKeyStoreState')))
 
@@ -492,9 +495,6 @@ extern "C" int native_gpu_trace_enabled(void) {return 0;}
 extern "C" void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
 extern "C" void sheng_display_standby_notify(bool) {}
 extern "C" void sheng_display_standby_wait_awake(void) {}
-extern "C" void sheng_dpu_vblank_arm(bool) {}
-extern "C" uint64_t sheng_dpu_vblank_last_abs(void) {return 0;}
-extern "C" int sheng_dpu_vblank_register(void (*)(void *), void *) {return -1;}
 extern "C" void sheng_gpu_note_display_wait(void) {}
 ''' + ('''extern "C" uint64_t native_legacy_surface_plane_offset(OSObject *,uint32_t) {return 0;}
 extern "C" uint64_t native_legacy_surface_plane_stride(OSObject *,uint32_t) {return 0;}
@@ -639,7 +639,7 @@ extern "C" OSObject *native_legacy_surface_copy_value(OSObject *,const char *,ui
     archive.unlink(missing_ok=True)
     objects = [
         late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
-        OUT / 'NabuLegacyDisplayProbe27.o', OUT / 'NabuCpuFreq.o', OUT / 'LegacyDisplaySupport27.o',
+        OUT / 'NabuLegacyDisplayProbe27.o', OUT / 'NabuCpuFreq.o', OUT / 'NabuDpuVblank.o', OUT / 'LegacyDisplaySupport27.o',
         gop_late, OUT / 'NabuKeyStoreProbe27.o', keyevents_late,
         aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'NabuSoftwareAesProbe27.o',
         touch_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o',

@@ -1934,7 +1934,7 @@ static IOReturn pollSurfaceProducerLocked(uint32_t fence)
         if(observed!=NativeAdrenoRingFenceComplete) {
             return kIOReturnIOError;
         }
-        const IOReturn status=g.submit->retireCompleted();
+        const IOReturn status=g.submit->scheduler()->advance();
         if(status) {
             return status;
         }
@@ -2034,10 +2034,31 @@ extern "C" IOReturn native_adreno_wait_surface_producer(uint32_t timeout_us,
             IOLockUnlock(g.lock);
             return status;
         }
-        const int awakened=IOLockSleepDeadline(g.lock,&g.completionEvent,deadline,THREAD_ABORTSAFE);
+        const uint64_t nowAbs=mach_absolute_time();
+        if(nowAbs>=deadline) {
+            IOLockUnlock(g.lock);
+            return kIOReturnTimeout;
+        }
+        // Sleep in short 500 us slices (clamped to deadline) so polled-IRQ platforms
+        // like nabu (irq=poll at 10 ms) observe fence completion promptly instead of
+        // stalling for the entire 50 ms deadline when no completionEvent wakeup arrives.
+        uint64_t slice=0;
+        clock_interval_to_deadline(500u,kMicrosecondScale,&slice);
+        if(slice>deadline) {
+            slice=deadline;
+        }
+        const int awakened=IOLockSleepDeadline(g.lock,&g.completionEvent,slice,THREAD_ABORTSAFE);
+        if(awakened==THREAD_TIMED_OUT) {
+            if(mach_absolute_time()>=deadline) {
+                const IOReturn finalStatus=pollSurfaceProducerLocked(fence);
+                IOLockUnlock(g.lock);
+                return finalStatus;
+            }
+            continue;
+        }
         if(awakened!=THREAD_AWAKENED) {
             IOLockUnlock(g.lock);
-            return awakened==THREAD_TIMED_OUT?kIOReturnTimeout:kIOReturnAborted;
+            return kIOReturnAborted;
         }
     }
 }
