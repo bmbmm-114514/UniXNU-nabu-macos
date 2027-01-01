@@ -142,46 +142,46 @@ static constexpr char kRenderServer[]="WindowServer";
 static constexpr char kRenderServer[]="backboardd";
 #endif
 enum : unsigned {NativeAdrenoMaxClients=32};
-/* Tiered 32-bit SMMU client VA windows (total 0x20000000..0xFE000000 <= 4 GiB):
+/* Tiered 32-bit SMMU client VA windows (total 0x20000000..0xFF800000 <= 4 GiB, all 2 MiB-aligned):
  *   slot  0: WindowServer / render server (1024 MiB)
- *   slot  1: com.apple.WebKit(.GPU)       ( 512 MiB) — retina LayerBacking tiles exceed 175 MiB
- *   slot  2: Safari                       ( 256 MiB)
- *   slot  3: iconservicesagen(t)          ( 256 MiB) — exceeded 128 MiB in int-198
+ *   slot  1: com.apple.WebKit(.GPU)       ( 768 MiB) — retina LayerBacking tiles on heavy sites (Bing/etc.)
+ *   slot  2: Safari                       ( 192 MiB)
+ *   slot  3: iconservicesagen(t)          ( 192 MiB) — exceeded 128 MiB in int-198
  *   slots 4..5: heavy GUI apps (128 MiB each: System Settings, Finder, Dock, etc.)
- *   slots 6..31: regular clients ( 48 MiB each) */
+ *   slots 6..31: regular clients ( 44 MiB each) */
 static constexpr struct {uint64_t start,bytes;} kClientWindows[NativeAdrenoMaxClients]={
     {0x20000000ull,0x40000000ull}, /* slot  0: 1024 MiB (WindowServer) */
-    {0x60000000ull,0x20000000ull}, /* slot  1:  512 MiB (com.apple.WebKit) */
-    {0x80000000ull,0x10000000ull}, /* slot  2:  256 MiB (Safari) */
-    {0x90000000ull,0x10000000ull}, /* slot  3:  256 MiB (iconservicesagen) */
-    {0xA0000000ull,0x08000000ull}, /* slot  4:  128 MiB (heavy GUI) */
-    {0xA8000000ull,0x08000000ull}, /* slot  5:  128 MiB (heavy GUI) */
-    {0xB0000000ull,0x03000000ull}, /* slot  6:   48 MiB */
-    {0xB3000000ull,0x03000000ull}, /* slot  7:   48 MiB */
-    {0xB6000000ull,0x03000000ull}, /* slot  8:   48 MiB */
-    {0xB9000000ull,0x03000000ull}, /* slot  9:   48 MiB */
-    {0xBC000000ull,0x03000000ull}, /* slot 10:   48 MiB */
-    {0xBF000000ull,0x03000000ull}, /* slot 11:   48 MiB */
-    {0xC2000000ull,0x03000000ull}, /* slot 12:   48 MiB */
-    {0xC5000000ull,0x03000000ull}, /* slot 13:   48 MiB */
-    {0xC8000000ull,0x03000000ull}, /* slot 14:   48 MiB */
-    {0xCB000000ull,0x03000000ull}, /* slot 15:   48 MiB */
-    {0xCE000000ull,0x03000000ull}, /* slot 16:   48 MiB */
-    {0xD1000000ull,0x03000000ull}, /* slot 17:   48 MiB */
-    {0xD4000000ull,0x03000000ull}, /* slot 18:   48 MiB */
-    {0xD7000000ull,0x03000000ull}, /* slot 19:   48 MiB */
-    {0xDA000000ull,0x03000000ull}, /* slot 20:   48 MiB */
-    {0xDD000000ull,0x03000000ull}, /* slot 21:   48 MiB */
-    {0xE0000000ull,0x03000000ull}, /* slot 22:   48 MiB */
-    {0xE3000000ull,0x03000000ull}, /* slot 23:   48 MiB */
-    {0xE6000000ull,0x03000000ull}, /* slot 24:   48 MiB */
-    {0xE9000000ull,0x03000000ull}, /* slot 25:   48 MiB */
-    {0xEC000000ull,0x03000000ull}, /* slot 26:   48 MiB */
-    {0xEF000000ull,0x03000000ull}, /* slot 27:   48 MiB */
-    {0xF2000000ull,0x03000000ull}, /* slot 28:   48 MiB */
-    {0xF5000000ull,0x03000000ull}, /* slot 29:   48 MiB */
-    {0xF8000000ull,0x03000000ull}, /* slot 30:   48 MiB */
-    {0xFB000000ull,0x03000000ull}, /* slot 31:   48 MiB (ends 0xFE000000 <= 0x100000000) */
+    {0x60000000ull,0x30000000ull}, /* slot  1:  768 MiB (com.apple.WebKit) */
+    {0x90000000ull,0x0C000000ull}, /* slot  2:  192 MiB (Safari) */
+    {0x9C000000ull,0x0C000000ull}, /* slot  3:  192 MiB (iconservicesagen) */
+    {0xA8000000ull,0x08000000ull}, /* slot  4:  128 MiB (heavy GUI) */
+    {0xB0000000ull,0x08000000ull}, /* slot  5:  128 MiB (heavy GUI) */
+    {0xB8000000ull,0x02C00000ull}, /* slot  6:   44 MiB */
+    {0xBAC00000ull,0x02C00000ull}, /* slot  7:   44 MiB */
+    {0xBD800000ull,0x02C00000ull}, /* slot  8:   44 MiB */
+    {0xC0400000ull,0x02C00000ull}, /* slot  9:   44 MiB */
+    {0xC3000000ull,0x02C00000ull}, /* slot 10:   44 MiB */
+    {0xC5C00000ull,0x02C00000ull}, /* slot 11:   44 MiB */
+    {0xC8800000ull,0x02C00000ull}, /* slot 12:   44 MiB */
+    {0xCB400000ull,0x02C00000ull}, /* slot 13:   44 MiB */
+    {0xCE000000ull,0x02C00000ull}, /* slot 14:   44 MiB */
+    {0xD0C00000ull,0x02C00000ull}, /* slot 15:   44 MiB */
+    {0xD3800000ull,0x02C00000ull}, /* slot 16:   44 MiB */
+    {0xD6400000ull,0x02C00000ull}, /* slot 17:   44 MiB */
+    {0xD9000000ull,0x02C00000ull}, /* slot 18:   44 MiB */
+    {0xDBC00000ull,0x02C00000ull}, /* slot 19:   44 MiB */
+    {0xDE800000ull,0x02C00000ull}, /* slot 20:   44 MiB */
+    {0xE1400000ull,0x02C00000ull}, /* slot 21:   44 MiB */
+    {0xE4000000ull,0x02C00000ull}, /* slot 22:   44 MiB */
+    {0xE6C00000ull,0x02C00000ull}, /* slot 23:   44 MiB */
+    {0xE9800000ull,0x02C00000ull}, /* slot 24:   44 MiB */
+    {0xEC400000ull,0x02C00000ull}, /* slot 25:   44 MiB */
+    {0xEF000000ull,0x02C00000ull}, /* slot 26:   44 MiB */
+    {0xF1C00000ull,0x02C00000ull}, /* slot 27:   44 MiB */
+    {0xF4800000ull,0x02C00000ull}, /* slot 28:   44 MiB */
+    {0xF7400000ull,0x02C00000ull}, /* slot 29:   44 MiB */
+    {0xFA000000ull,0x02C00000ull}, /* slot 30:   44 MiB */
+    {0xFCC00000ull,0x02C00000ull}, /* slot 31:   44 MiB (ends 0xFF800000 <= 0x100000000) */
 };
 static_assert(unsigned(NativeAdrenoMaxClients) * unsigned(NativeAdrenoAbiMaxQueues) <= 256,
               "Client queue ranges must fit within NativeAdrenoScheduler's 256-queue table");

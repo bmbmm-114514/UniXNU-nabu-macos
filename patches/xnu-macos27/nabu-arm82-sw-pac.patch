@@ -268,7 +268,7 @@ index 51ab98c..814ce0d 100644
  	retab
  #else
  	ret
-@@ -2931,3 +2970,1206 @@ Lpanic_lockdown_record_debug_data_done:
+@@ -2931,3 +2970,1670 @@ Lpanic_lockdown_record_debug_data_done:
  //#include	"globals_asm.h"
  
  /* vim: set ts=4: */
@@ -1024,7 +1024,7 @@ index 51ab98c..814ce0d 100644
 +	b		Lsw_pac_el0_set_pc
 +
 +Lsw_pac_el0_chk_1src:
-+	/* 2. 1-src PAC{I,D}{A,B}, AUT{I,D}{A,B}, PAC*Z, AUT*Z -> NOP; XPAC{I,D} emulate */
++	/* 2. 1-src PAC{I,D}{A,B}, AUT{I,D}{A,B}, PAC*Z, AUT*Z, XPAC{I,D} -> NOP / AND */
 +	movz	w11, #0xDAC1, lsl #16
 +	movz	w12, #0xFFFF, lsl #16
 +	movk	w12, #0x8000
@@ -1040,15 +1040,38 @@ index 51ab98c..814ce0d 100644
 +	cmp		w12, #31
 +	b.ne	Lsw_pac_el0_chk_bra
 +1:
-+	/* Only patch PAC* (op in 0x00..0x03, 0x08..0x0B) to NOP.
-+	 * Keep AUT* (bit 2 set) and XPAC* (op >= 0x10) on the fast register-only
-+	 * strip emulation path so arm64e `aut* + xpac* + cmp + brk #0xc47x`
-+	 * sequences never mismatch on tagged/high8 pointers. */
-+	cmp		w11, #0x0F
-+	b.hi	10f
-+	tbnz	w11, #2, 10f
++	/* PAC* (op < 0x10 && !(op & 4)) -> NOP (0xD503201F).
++	 * AUT* / XPAC* with Rd == 31 (XZR) -> NOP (AND imm Rd=31 writes SP!).
++	 * AUTI* / XPACI (Rd != 31) -> AND Xd, Xd, #0x00007FFFFFFFFFFF (0x9240B800).
++	 * AUTD* / XPACD (Rd != 31) -> AND Xd, Xd, #0xFF007FFFFFFFFFFF (0x9248D800). */
 +	movz	w15, #0xD503, lsl #16
-+	movk	w15, #0x201F					// NOP
++	movk	w15, #0x201F					// default: NOP
++	cmp		w11, #0x10
++	b.hs	11f								// XPACI (0x10) / XPACD (0x11)
++	tbz		w11, #2, 14f					// PAC* -> patch to NOP
++11:
++	and		w12, w9, #0x1F					// rd
++	cmp		w12, #31
++	b.eq	14f								// XZR -> patch to NOP (never AND SP)
++	cmp		w11, #0x10
++	b.lo	12f
++	tst		w11, #1							// XPACI (0x10) vs XPACD (0x11)
++	b.ne	13f
++	b		121f
++12:
++	tst		w11, #2							// AUTI* vs AUTD*
++	b.ne	13f
++121:
++	movz	w15, #0x9240, lsl #16
++	movk	w15, #0xB800					// AND Xd, Xd, #0x00007FFFFFFFFFFF
++	b		131f
++13:
++	movz	w15, #0x9248, lsl #16
++	movk	w15, #0xD800					// AND Xd, Xd, #0xFF007FFFFFFFFFFF
++131:
++	orr		w15, w15, w12					// Rd
++	orr		w15, w15, w12, lsl #5			// Rn = Rd
++14:
 +	bl		Lsw_pac_el0_try_patch
 +	cbnz	w0, Lsw_pac_el0_eret_same_pc
 +10:
@@ -1275,7 +1298,7 @@ index 51ab98c..814ce0d 100644
 +	movk	w12, #0x42A0
 +	and		w13, w9, w11
 +	cmp		w13, w12
-+	b.ne	Lsw_pac_el0_chk_already_patched
++	b.ne	Lsw_pac_el0_chk_fjcvtzs
 +	tbnz	w9, #21, 1f						// bit 21 = 1 for MRS
 +	/* MSR DIT, Xt -> NOP */
 +	movz	w15, #0xD503, lsl #16
@@ -1295,6 +1318,285 @@ index 51ab98c..814ce0d 100644
 +	cmp		w12, #31
 +	b.eq	Lsw_pac_el0_adv4
 +	str		xzr, [sp, x12, lsl #3]
++	b		Lsw_pac_el0_adv4
++
++Lsw_pac_el0_chk_fjcvtzs:
++	/* 10. FEAT_JSCVT FJCVTZS Wd, Dn : (w9 & 0xFFFFFC00) == 0x1E7E0000 */
++	movz	w11, #0xFFFF, lsl #16
++	movk	w11, #0xFC00
++	and		w13, w9, w11
++	movz	w12, #0x1E7E, lsl #16
++	cmp		w13, w12
++	b.ne	Lsw_pac_el0_chk_frintts
++	mrs		x11, CPACR_EL1
++	tbz		x11, #20, Lsw_pac_el0_fallback
++	ubfx	w0, w9, #5, #5					// rn
++	bl		Lsw_pac_el0_read_dreg			// x0 = raw 64-bit d[rn]
++	lsr		x1, x0, #63						// sign
++	ubfx	x2, x0, #52, #11				// exp
++	ubfx	x3, x0, #0, #52					// frac
++	mov		w4, #0							// res = 0
++	mov		w5, #0							// exact = 0
++	cbnz	x2, 1f
++	cmp		x0, #0
++	cset	w5, eq							// +0.0 -> exact=1; -0.0/subnormal -> exact=0
++	b		9f
++1:
++	cmp		w2, #0x7FF
++	b.eq	9f
++	subs	w6, w2, #1023					// e = exp - 1023
++	b.lt	9f
++	cmp		w6, #84
++	b.ge	9f
++	mov		x7, #1
++	orr		x7, x3, x7, lsl #52				// sig = (1ULL << 52) | frac
++	cmp		w6, #52
++	b.gt	2f
++	mov		w8, #52
++	sub		w8, w8, w6						// shift = 52 - e
++	lsr		x11, x7, x8						// mag = sig >> shift
++	mov		w12, #0							// has_frac = 0
++	cbz		w8, 3f
++	mov		x13, #1
++	lsl		x13, x13, x8
++	sub		x13, x13, #1
++	tst		x7, x13
++	cset	w12, ne
++	b		3f
++2:
++	sub		w8, w6, #52
++	lsl		x11, x7, x8						// mag = sig << (e - 52)
++	mov		w12, #0							// has_frac = 0
++3:
++	neg		w13, w11
++	cmp		x1, #0
++	csel	w4, w13, w11, ne				// res = sign ? -mag : mag
++	cbnz	w12, 9f
++	cmp		w6, #31
++	b.gt	9f
++	movz	x13, #0x8000, lsl #16			// 0x80000000
++	sub		x14, x13, #1					// 0x7FFFFFFF
++	cmp		x1, #0
++	csel	x13, x13, x14, ne				// limit
++	cmp		x11, x13
++	cset	w5, ls
++9:
++	and		w12, w9, #0x1F					// rd
++	cmp		w12, #31
++	b.eq	91f
++	str		x4, [sp, x12, lsl #3]
++91:
++	mrs		x11, SPSR_EL1
++	bic		x11, x11, #0xF0000000
++	cbz		w5, 92f
++	orr		x11, x11, #0x40000000			// Z = 1
++92:
++	msr		SPSR_EL1, x11
++	adrp	x13, EXT(arm82_sw_fjcvtzs_count)@page
++	add		x13, x13, EXT(arm82_sw_fjcvtzs_count)@pageoff
++93:
++	ldxr	x14, [x13]
++	add		x14, x14, #1
++	stxr	w15, x14, [x13]
++	cbnz	w15, 93b
++	b		Lsw_pac_el0_adv4
++
++Lsw_pac_el0_chk_frintts:
++	/* 11. FEAT_FRINTTS FRINT32Z/X, FRINT64Z/X : (w9 & 0xFFBE7C00) == 0x1E284000 */
++	movz	w11, #0xFFBE, lsl #16
++	movk	w11, #0x7C00
++	and		w13, w9, w11
++	movz	w12, #0x1E28, lsl #16
++	movk	w12, #0x4000
++	cmp		w13, w12
++	b.ne	Lsw_pac_el0_chk_already_patched
++	mrs		x11, CPACR_EL1
++	tbz		x11, #20, Lsw_pac_el0_fallback
++	ubfx	w0, w9, #5, #5					// rn
++	bl		Lsw_pac_el0_read_dreg			// x0 = raw 64-bit d[rn]
++	mov		w1, #3							// rmode = RZ (3) for FRINT*Z
++	tbz		w9, #15, 100f					// bit 15 = is_exact
++	mrs		x1, fpcr
++	ubfx	w1, w1, #22, #2					// FPCR.RMode
++100:
++	tbnz	w9, #22, 101f					// bit 22 = is_double
++	/* Single precision */
++	movz	x2, #0xCF00, lsl #16
++	tbz		w9, #16, 102f					// bit 16 = is_64
++	movz	x2, #0xDF00, lsl #16
++102:
++	mov		w13, w0							// orig_bits = (uint64_t)(uint32_t)bits
++	lsr		w3, w0, #31						// sign
++	ubfx	w4, w0, #23, #8					// exp
++	ubfx	w5, w0, #0, #23					// frac
++	mov		w6, #0xFF						// exp_max
++	mov		w7, #127						// bias
++	mov		w8, #23							// frac_bits
++	lsl		x11, x3, #31					// zero_res
++	movz	x12, #0x3F80, lsl #16
++	orr		x12, x12, x11					// one_res
++	b		104f
++101:
++	/* Double precision */
++	movz	x2, #0xC1E0, lsl #48
++	tbz		w9, #16, 103f					// bit 16 = is_64
++	movz	x2, #0xC3E0, lsl #48
++103:
++	mov		x13, x0							// orig_bits = bits
++	lsr		x3, x0, #63						// sign
++	ubfx	x4, x0, #52, #11				// exp
++	ubfx	x5, x0, #0, #52					// frac
++	mov		w6, #0x7FF						// exp_max
++	mov		w7, #1023						// bias
++	mov		w8, #52							// frac_bits
++	lsl		x11, x3, #63					// zero_res
++	movz	x12, #0x3FF0, lsl #48
++	orr		x12, x12, x11					// one_res
++104:
++	mov		w14, #0							// inexact = 0
++	cmp		w4, w6
++	b.ne	1f
++	mov		x15, x2							// NaN/Inf -> out_of_range
++	b		Lsw_pac_el0_frintts_done
++1:
++	cbnz	w4, 2f
++	cbnz	x5, 10f
++	mov		x15, x11						// +/-0.0 -> zero_res
++	b		Lsw_pac_el0_frintts_done
++10:
++	/* Subnormal */
++	mov		w14, #1
++	mov		w25, #0
++	cmp		w1, #1
++	b.ne	11f
++	eor		w25, w3, #1
++	b		12f
++11:
++	cmp		w1, #2
++	b.ne	12f
++	mov		w25, w3
++12:
++	cmp		w25, #0
++	csel	x15, x12, x11, ne
++	b		Lsw_pac_el0_frintts_done
++2:
++	sub		w16, w4, w7						// e = exp - bias
++	mov		w17, #31
++	tbz		w9, #16, 21f
++	mov		w17, #63						// limit_exp
++21:
++	cmp		w16, w17
++	b.lt	3f
++	mov		x15, x2							// e >= limit_exp -> out_of_range
++	b		Lsw_pac_el0_frintts_done
++3:
++	cmp		w16, #0
++	b.ge	4f
++	/* e < 0: 0 < |val| < 1 */
++	mov		w14, #1
++	mov		w25, #0
++	cbnz	w1, 31f
++	cmn		w16, #1
++	b.ne	34f
++	cmp		x5, #0
++	cset	w25, ne
++	b		34f
++31:
++	cmp		w1, #1
++	b.ne	32f
++	eor		w25, w3, #1
++	b		34f
++32:
++	cmp		w1, #2
++	b.ne	34f
++	mov		w25, w3
++34:
++	cmp		w25, #0
++	csel	x15, x12, x11, ne
++	b		Lsw_pac_el0_frintts_done
++4:
++	cmp		w16, w8
++	b.lt	5f
++	mov		x15, x13						// exact integer already in range
++	b		Lsw_pac_el0_frintts_done
++5:
++	sub		w18, w8, w16					// shift = frac_bits - e
++	mov		x19, #1
++	lsl		x19, x19, x8
++	orr		x19, x19, x5					// sig
++	mov		x20, #1
++	lsl		x20, x20, x18					// 1ULL << shift
++	sub		x21, x20, #1					// frac_mask
++	and		x22, x19, x21					// rem
++	cbnz	x22, 6f
++	mov		x15, x13						// rem == 0 -> exact
++	b		Lsw_pac_el0_frintts_done
++6:
++	mov		w14, #1							// inexact = 1
++	lsr		x23, x20, #1					// half
++	lsr		x24, x19, x18
++	and		x24, x24, #1					// int_lsb
++	mov		w25, #0
++	cbnz	w1, 61f
++	cmp		x22, x23
++	b.hi	63f
++	b.lo	64f
++	cbnz	x24, 63f
++	b		64f
++61:
++	cmp		w1, #1
++	b.ne	62f
++	eor		w25, w3, #1
++	b		64f
++62:
++	cmp		w1, #2
++	b.ne	64f
++	mov		w25, w3
++	b		64f
++63:
++	mov		w25, #1
++64:
++	bic		x19, x19, x21					// rsig
++	cbz		w25, 7f
++	add		x19, x19, x20
++7:
++	mov		x20, #2
++	lsl		x20, x20, x8					// 2ULL << frac_bits
++	cmp		x19, x20
++	b.ne	8f
++	lsr		x19, x19, #1
++	add		w16, w16, #1
++8:
++	cmp		w16, w17
++	b.lt	81f
++	mov		x15, x2
++	b		Lsw_pac_el0_frintts_done
++81:
++	add		w16, w16, w7					// new_exp (zero-extended into x16)
++	mov		x20, #1
++	lsl		x20, x20, x8
++	sub		x20, x20, #1
++	and		x19, x19, x20					// new_frac
++	lsl		x16, x16, x8
++	orr		x15, x11, x16
++	orr		x15, x15, x19
++Lsw_pac_el0_frintts_done:
++	and		w0, w9, #0x1F					// rd
++	mov		x1, x15
++	bl		Lsw_pac_el0_write_dreg
++	tbz		w9, #15, 91f					// !is_exact -> skip FPSR
++	cbz		w14, 91f						// !inexact -> skip FPSR
++	mrs		x11, fpsr
++	orr		w11, w11, #0x10					// IXC (bit 4)
++	msr		fpsr, x11
++91:
++	adrp	x13, EXT(arm82_sw_frintts_count)@page
++	add		x13, x13, EXT(arm82_sw_frintts_count)@pageoff
++92:
++	ldxr	x14, [x13]
++	add		x14, x14, #1
++	stxr	w15, x14, [x13]
++	cbnz	w15, 92b
 +
 +Lsw_pac_el0_adv4:
 +	add		x12, x10, #4
@@ -1447,12 +1749,174 @@ index 51ab98c..814ce0d 100644
 +	b.eq	Lsw_pac_el0_already_patched
 +	movk	w12, #0x0C00
 +	cmp		w13, w12
++	b.eq	Lsw_pac_el0_already_patched
++	/* AND Xd, Xd, #0x00007FFFFFFFFFFF (0x9240B800) / #0xFF007FFFFFFFFFFF (0x9248D800), mask 0xFFFFFC00 */
++	movz	w11, #0xFFFF, lsl #16
++	movk	w11, #0xFC00
++	and		w13, w9, w11
++	movz	w12, #0x9240, lsl #16
++	movk	w12, #0xB800
++	cmp		w13, w12
++	b.eq	Lsw_pac_el0_already_patched
++	movz	w12, #0x9248, lsl #16
++	movk	w12, #0xD800
++	cmp		w13, w12
 +	b.ne	Lsw_pac_el0_fallback
 +Lsw_pac_el0_already_patched:
 +	ic		ialluis
 +	dsb		ish
 +	isb
 +	b		Lsw_pac_el0_eret_same_pc
++
++/*
++ * Fast register-only d0..d31 read/write helpers for Larm82_sw_pac_el0
++ * (caller already verified CPACR_EL1.FPEN bit 20 == 1).
++ * Lsw_pac_el0_read_dreg:  w0 = reg (0..31) -> x0 = raw d[reg]; clobbers x2
++ * Lsw_pac_el0_write_dreg: w0 = reg (0..31), x1 = raw bits -> d[reg]; clobbers x2
++ */
++	.align 2
++Lsw_pac_el0_read_dreg:
++	adr		x2, Lsw_pac_el0_read_dreg_tbl
++	add		x2, x2, x0, lsl #3
++	br		x2
++	.align 3
++Lsw_pac_el0_read_dreg_tbl:
++	fmov	x0, d0
++	ret
++	fmov	x0, d1
++	ret
++	fmov	x0, d2
++	ret
++	fmov	x0, d3
++	ret
++	fmov	x0, d4
++	ret
++	fmov	x0, d5
++	ret
++	fmov	x0, d6
++	ret
++	fmov	x0, d7
++	ret
++	fmov	x0, d8
++	ret
++	fmov	x0, d9
++	ret
++	fmov	x0, d10
++	ret
++	fmov	x0, d11
++	ret
++	fmov	x0, d12
++	ret
++	fmov	x0, d13
++	ret
++	fmov	x0, d14
++	ret
++	fmov	x0, d15
++	ret
++	fmov	x0, d16
++	ret
++	fmov	x0, d17
++	ret
++	fmov	x0, d18
++	ret
++	fmov	x0, d19
++	ret
++	fmov	x0, d20
++	ret
++	fmov	x0, d21
++	ret
++	fmov	x0, d22
++	ret
++	fmov	x0, d23
++	ret
++	fmov	x0, d24
++	ret
++	fmov	x0, d25
++	ret
++	fmov	x0, d26
++	ret
++	fmov	x0, d27
++	ret
++	fmov	x0, d28
++	ret
++	fmov	x0, d29
++	ret
++	fmov	x0, d30
++	ret
++	fmov	x0, d31
++	ret
++
++	.align 2
++Lsw_pac_el0_write_dreg:
++	adr		x2, Lsw_pac_el0_write_dreg_tbl
++	add		x2, x2, x0, lsl #3
++	br		x2
++	.align 3
++Lsw_pac_el0_write_dreg_tbl:
++	fmov	d0, x1
++	ret
++	fmov	d1, x1
++	ret
++	fmov	d2, x1
++	ret
++	fmov	d3, x1
++	ret
++	fmov	d4, x1
++	ret
++	fmov	d5, x1
++	ret
++	fmov	d6, x1
++	ret
++	fmov	d7, x1
++	ret
++	fmov	d8, x1
++	ret
++	fmov	d9, x1
++	ret
++	fmov	d10, x1
++	ret
++	fmov	d11, x1
++	ret
++	fmov	d12, x1
++	ret
++	fmov	d13, x1
++	ret
++	fmov	d14, x1
++	ret
++	fmov	d15, x1
++	ret
++	fmov	d16, x1
++	ret
++	fmov	d17, x1
++	ret
++	fmov	d18, x1
++	ret
++	fmov	d19, x1
++	ret
++	fmov	d20, x1
++	ret
++	fmov	d21, x1
++	ret
++	fmov	d22, x1
++	ret
++	fmov	d23, x1
++	ret
++	fmov	d24, x1
++	ret
++	fmov	d25, x1
++	ret
++	fmov	d26, x1
++	ret
++	fmov	d27, x1
++	ret
++	fmov	d28, x1
++	ret
++	fmov	d29, x1
++	ret
++	fmov	d30, x1
++	ret
++	fmov	d31, x1
++	ret
 +
 +Lsw_pac_el0_fallback:
 +	ldr		x30, [sp, #0x0F0]
