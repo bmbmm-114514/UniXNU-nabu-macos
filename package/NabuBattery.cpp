@@ -16,6 +16,7 @@
 #include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
+#include "NabuFastCharge.h"
 #include "NabuSpmi.h"
 
 extern "C" {
@@ -175,10 +176,17 @@ class NabuBattery : public IOPMPowerSource {
                 external = ((pps & 0x10u) != 0) && ((pps & 0x01u) != 0);
             }
         }
+        const bool ppsActive = nabu_fastchg_is_pps_active();
+        if (ppsActive) {
+            external = true;
+        }
 
         bool charging = false;
         bool full = false;
-        if (apidChgr != NabuSpmi::kInvalidApid) {
+        if (ppsActive) {
+            charging = true;
+            full = (pct == 100u);
+        } else if (apidChgr != NabuSpmi::kInvalidApid) {
             uint8_t chgSts = 0;
             if (spmi.read8(apidChgr, 0x06u, &chgSts)) {
                 const uint8_t st = chgSts & 0x07u;
@@ -188,6 +196,16 @@ class NabuBattery : public IOPMPowerSource {
         } else {
             charging = external && (pct < 100u);
             full = external && (pct == 100u);
+        }
+
+        nabu_fastchg_update_battery(mv, ma, pct, tempCentiC, tempValid);
+
+        uint32_t adptW = 0, adptMv = 0, adptMa = 0;
+        nabu_fastchg_get_adapter(&adptW, &adptMv, &adptMa);
+        if (external && adptW == 0u) {
+            adptW = 18u;
+            adptMv = 5000u;
+            adptMa = 3000u;
         }
 
         setBatteryInstalled(true);
@@ -203,7 +221,7 @@ class NabuBattery : public IOPMPowerSource {
         setAtWarnLevel(!external && pct <= 10u);
         setAtCriticalLevel(!external && pct <= 2u);
         setTimeRemaining(0xffff);
-        setAdapterInfo(external ? 18 : 0);
+        setAdapterInfo(external ? static_cast<int>(adptW) : 0);
 
         setNum("DesignCapacity", kDesignCapacityMah);
         setNum("AppleRawCurrentCapacity", (kDesignCapacityMah * pct) / 100u);
@@ -217,13 +235,17 @@ class NabuBattery : public IOPMPowerSource {
         setStr("DeviceName", "BN4E");
         if (tempValid) setNum("Temperature", tempCentiC);
 
+        char fcStatus[192] = {};
+        nabu_fastchg_format_status(fcStatus, sizeof fcStatus);
+        setStr("NabuFastChargeStatus", fcStatus);
+
         if (OSDictionary *adapter = OSDictionary::withCapacity(4)) {
             OSNumber *fam = OSNumber::withNumber(external ? 0xe000400au : 0u, 32);
             if (fam) { adapter->setObject(kIOPMPSAdapterDetailsFamilyKey, fam); fam->release(); }
             if (external) {
-                OSNumber *w = OSNumber::withNumber(18ULL, 32);
-                OSNumber *v = OSNumber::withNumber(5000ULL, 32);
-                OSNumber *a = OSNumber::withNumber(3000ULL, 32);
+                OSNumber *w = OSNumber::withNumber(static_cast<unsigned long long>(adptW), 32);
+                OSNumber *v = OSNumber::withNumber(static_cast<unsigned long long>(adptMv), 32);
+                OSNumber *a = OSNumber::withNumber(static_cast<unsigned long long>(adptMa), 32);
                 if (w) { adapter->setObject(kIOPMPSAdapterDetailsWattsKey, w); w->release(); }
                 if (v) { adapter->setObject(kIOPMPSAdapterDetailsVoltage, v); v->release(); }
                 if (a) { adapter->setObject(kIOPMPSAdapterDetailsAmperageKey, a); a->release(); }
@@ -288,8 +310,27 @@ public:
         }
 
         pollOnce();
+        nabu_fastchg_init(this, loop);
         pollTimer->setTimeoutMS(kPollIntervalMs);
         return true;
+    }
+
+    bool willTerminate(IOService *provider, IOOptionBits options) override {
+        nabu_fastchg_shutdown();
+        return IOPMPowerSource::willTerminate(provider, options);
+    }
+
+    void stop(IOService *provider) override {
+        nabu_fastchg_shutdown();
+        if (pollTimer) pollTimer->cancelTimeout();
+        IOPMPowerSource::stop(provider);
+    }
+
+    IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override {
+        if (powerStateOrdinal == 0u) {
+            nabu_fastchg_shutdown();
+        }
+        return IOPMPowerSource::setPowerState(powerStateOrdinal, whatDevice);
     }
 };
 

@@ -242,7 +242,7 @@ kernel_args = [
   "nabu-touch=1", "nabu-rotate=270",
   "dpu-scanout=2", "dpu-vblank=1",
   "nabu-usb=1", "nabu-usb-vbus=2",
-  "nabu-backlight=1", "nabu-battery=1", "nabu-buttons=1", "nabu-modem=2",
+  "nabu-backlight=1", "nabu-battery=1", "nabu-fastchg=2", "nabu-buttons=1", "nabu-modem=2",
   "nabu-gpu=1", "native-adreno-metal=1", "gpu-addon=1", "gpu-owned-coherent=1", "nabu-fb-coherent=0",
   "armcpu-self-ipi=1", "armcpu-edge=1", "timebase-hz=19200000",
   "vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget",
