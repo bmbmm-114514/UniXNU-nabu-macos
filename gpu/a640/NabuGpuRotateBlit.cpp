@@ -358,14 +358,33 @@ static IOReturn acquireSrcSlot(NativeAdrenoVm *vm, uint32_t output_bits,
     const unsigned wb = slot.mem.cpuCacheCoherent() ? 1u : 0u;
     uint64_t handle = 0;
     unsigned usedSh = 2u;
-    // Match WindowServer's existing Metal mapping shareability to avoid NativeAdrenoVm::preflight alias conflict.
+    // Match WindowServer's existing Metal mapping shareability/cacheability to avoid
+    // NativeAdrenoVm::preflight alias conflict.
     // With nabu-fb-coherent=0, imported IOSurfaces use SH=2; if mapped coherent (SH=3), retry with SH=3.
     st = vm->map(&slot.mem, 0, iova, ArmSmmu4KRead, wb, 2u, &handle);
     if (st == kIOReturnBadArgument && slot.mem.cpuCacheCoherent() && vm->cachedCoherentImports()) {
         usedSh = 3u;
         st = vm->map(&slot.mem, 0, iova, ArmSmmu4KRead, wb, 3u, &handle);
     }
+    if (st == kIOReturnBadArgument && wb != 0u) {
+        // If another mapping holds these physical pages as NormalUncached (wb=0, sh=2),
+        // re-import with force_uncached=true so SMMU attributes match exactly.
+        (void)slot.mem.release(false);
+        st = slot.mem.importDescriptor(srcMem, output_bits, true /* force_uncached */, true /* read_only */);
+        if (st == kIOReturnSuccess) {
+            usedSh = 2u;
+            st = vm->map(&slot.mem, 0, iova, ArmSmmu4KRead, 0u, 2u, &handle);
+        }
+    }
     if (st != kIOReturnSuccess) {
+        static uint32_t sMapFailLog;
+        const uint32_t fn = __atomic_fetch_add(&sMapFailLog, 1u, __ATOMIC_RELAXED);
+        if (fn < 8u) {
+            IOLog("NabuGPU: rotate-blit src map fail #%u st=0x%x bytes=%zu wb=%u mode=%u cohImp=%u\n",
+                  fn + 1u, static_cast<unsigned>(st), bytes, wb,
+                  static_cast<unsigned>(slot.mem.cpuCacheMode()),
+                  vm->cachedCoherentImports() ? 1u : 0u);
+        }
         (void)slot.mem.release(false);
         return st;
     }
@@ -569,10 +588,14 @@ extern "C" IOReturn nabu_gpu_rotate_blit_locked(
     // Validate geometry & 64-byte pitch alignment required by A6XX A2D linear surfaces.
     if (!srcW || !srcH || srcW > 16384u || srcH > 16384u ||
         (srcStride & 63u) != 0u || (dstStride & 63u) != 0u ||
-        srcStride < srcW * 4u || dstStride < srcH * 4u) {
-        return kIOReturnBadArgument;
-    }
-    if (uint64_t(srcStride) * srcH > srcMem->getLength()) {
+        srcStride < srcW * 4u || dstStride < srcH * 4u ||
+        uint64_t(srcStride) * srcH > srcMem->getLength()) {
+        static uint32_t sGeomFailLog;
+        const uint32_t fn = __atomic_fetch_add(&sGeomFailLog, 1u, __ATOMIC_RELAXED);
+        if (fn < 8u) {
+            IOLog("NabuGPU: rotate-blit async geom fail #%u %ux%u srcStride=%u dstStride=%u memLen=%llu\n",
+                  fn + 1u, srcW, srcH, srcStride, dstStride, (unsigned long long)srcMem->getLength());
+        }
         return kIOReturnBadArgument;
     }
 
@@ -868,10 +891,14 @@ extern "C" IOReturn nabu_gpu_rotate_blit_async_locked(
     }
     if (!srcW || !srcH || srcW > 16384u || srcH > 16384u ||
         (srcStride & 63u) != 0u || (dstStride & 63u) != 0u ||
-        srcStride < srcW * 4u || dstStride < srcH * 4u) {
-        return kIOReturnBadArgument;
-    }
-    if (uint64_t(srcStride) * srcH > srcMem->getLength()) {
+        srcStride < srcW * 4u || dstStride < srcH * 4u ||
+        uint64_t(srcStride) * srcH > srcMem->getLength()) {
+        static uint32_t sGeomFailLog;
+        const uint32_t fn = __atomic_fetch_add(&sGeomFailLog, 1u, __ATOMIC_RELAXED);
+        if (fn < 8u) {
+            IOLog("NabuGPU: rotate-blit async geom fail #%u %ux%u srcStride=%u dstStride=%u memLen=%llu\n",
+                  fn + 1u, srcW, srcH, srcStride, dstStride, (unsigned long long)srcMem->getLength());
+        }
         return kIOReturnBadArgument;
     }
     if (!ensureAsyncWorker()) {
