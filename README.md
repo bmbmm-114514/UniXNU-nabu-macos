@@ -1,3 +1,5 @@
+等可以日用再人工写一下README（
+
 # UniXNU-nabu-macos
 
 **Xiaomi Pad 5（`nabu`，Qualcomm SM8150 / Snapdragon 860，ARMv8.2-A）** 原生 **macOS 27.3（`26C5035r`，XNU `12377.121.6`，`arm64e`，4KB 页）** 移植仓库，基于 [**UniXNU**](https://github.com/UniXNU/UniXNU) 构建。
