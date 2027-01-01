@@ -18,7 +18,7 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
 --- a/bsd/kern/kern_mib.c
 +++ b/bsd/kern/kern_mib.c
-@@ -208,6 +208,18 @@
+@@ -208,6 +208,48 @@
  SYSCTL_NODE(_kern, OID_AUTO, bridge, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
      "bridge");
  
@@ -26,12 +26,42 @@ diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
 +extern uint64_t arm82_sw_pac_patched_count;
 +extern uint32_t arm82_sw_pac_patch_enabled;
 +extern uint32_t arm82_sw_pac_patch_active;
++extern uint64_t arm82_sw_fjcvtzs_count;
++extern uint64_t arm82_sw_frintts_count;
++extern uint64_t arm82_sw_eor3_count;
++extern uint32_t arm82_sw_fjcvtzs_last_insn;
++extern uint64_t arm82_sw_fjcvtzs_last_bits;
++extern uint32_t arm82_sw_fjcvtzs_last_res;
++extern uint32_t arm82_sw_fjcvtzs_last_cpsr;
 +SYSCTL_QUAD(_kern, OID_AUTO, nabu_pac_patched, CTLFLAG_RD | CTLFLAG_LOCKED,
 +    &arm82_sw_pac_patched_count, "Count of EL0 SW-PAC/ECV instructions patched in-place");
 +SYSCTL_UINT(_kern, OID_AUTO, nabu_pac_patch_enabled, CTLFLAG_RD | CTLFLAG_LOCKED,
 +    &arm82_sw_pac_patch_enabled, 0, "EL0 SW-PAC/ECV patch-on-first-trap enabled");
 +SYSCTL_UINT(_kern, OID_AUTO, nabu_pac_patch_active, CTLFLAG_RW | CTLFLAG_LOCKED,
 +    &arm82_sw_pac_patch_active, 0, "EL0 SW-PAC/ECV patch-on-first-trap currently active");
++SYSCTL_QUAD(_kern, OID_AUTO, nabu_fjcvtzs_count, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &arm82_sw_fjcvtzs_count, "Count of emulated FJCVTZS instructions");
++SYSCTL_QUAD(_kern, OID_AUTO, nabu_frintts_count, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &arm82_sw_frintts_count, "Count of emulated FRINT32/64 instructions");
++SYSCTL_QUAD(_kern, OID_AUTO, nabu_eor3_count, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &arm82_sw_eor3_count, "Count of emulated EOR3/BCAX instructions");
++
++static int
++sysctl_nabu_fjcvtzs_last(__unused struct sysctl_oid *oidp, __unused void *arg1,
++    __unused int arg2, struct sysctl_req *req)
++{
++	char buf[96];
++	snprintf(buf, sizeof(buf), "insn=0x%08x bits=0x%016llx res=0x%08x cpsr=0x%08x",
++	    arm82_sw_fjcvtzs_last_insn,
++	    (unsigned long long)arm82_sw_fjcvtzs_last_bits,
++	    arm82_sw_fjcvtzs_last_res,
++	    arm82_sw_fjcvtzs_last_cpsr);
++	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
++}
++SYSCTL_PROC(_kern, OID_AUTO, nabu_fjcvtzs_last,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_nabu_fjcvtzs_last, "A",
++    "Last emulated FJCVTZS insn, input bits, result, and cpsr");
 +#endif /* HAS_SOFT_PAC */
 +
  #define SYSCTL_RETURN(r, x)     SYSCTL_OUT(r, &x, sizeof(x))
@@ -238,7 +268,7 @@ index 51ab98c..814ce0d 100644
  	retab
  #else
  	ret
-@@ -2931,3 +2970,1142 @@ Lpanic_lockdown_record_debug_data_done:
+@@ -2931,3 +2970,1206 @@ Lpanic_lockdown_record_debug_data_done:
  //#include	"globals_asm.h"
  
  /* vim: set ts=4: */
@@ -698,38 +728,70 @@ index 51ab98c..814ce0d 100644
 +	br		x2
 +	.align 3
 +Lsw_read_dreg_tbl:
-+	str		d0,  [x1]; b Lsw_read_dreg_ok
-+	str		d1,  [x1]; b Lsw_read_dreg_ok
-+	str		d2,  [x1]; b Lsw_read_dreg_ok
-+	str		d3,  [x1]; b Lsw_read_dreg_ok
-+	str		d4,  [x1]; b Lsw_read_dreg_ok
-+	str		d5,  [x1]; b Lsw_read_dreg_ok
-+	str		d6,  [x1]; b Lsw_read_dreg_ok
-+	str		d7,  [x1]; b Lsw_read_dreg_ok
-+	str		d8,  [x1]; b Lsw_read_dreg_ok
-+	str		d9,  [x1]; b Lsw_read_dreg_ok
-+	str		d10, [x1]; b Lsw_read_dreg_ok
-+	str		d11, [x1]; b Lsw_read_dreg_ok
-+	str		d12, [x1]; b Lsw_read_dreg_ok
-+	str		d13, [x1]; b Lsw_read_dreg_ok
-+	str		d14, [x1]; b Lsw_read_dreg_ok
-+	str		d15, [x1]; b Lsw_read_dreg_ok
-+	str		d16, [x1]; b Lsw_read_dreg_ok
-+	str		d17, [x1]; b Lsw_read_dreg_ok
-+	str		d18, [x1]; b Lsw_read_dreg_ok
-+	str		d19, [x1]; b Lsw_read_dreg_ok
-+	str		d20, [x1]; b Lsw_read_dreg_ok
-+	str		d21, [x1]; b Lsw_read_dreg_ok
-+	str		d22, [x1]; b Lsw_read_dreg_ok
-+	str		d23, [x1]; b Lsw_read_dreg_ok
-+	str		d24, [x1]; b Lsw_read_dreg_ok
-+	str		d25, [x1]; b Lsw_read_dreg_ok
-+	str		d26, [x1]; b Lsw_read_dreg_ok
-+	str		d27, [x1]; b Lsw_read_dreg_ok
-+	str		d28, [x1]; b Lsw_read_dreg_ok
-+	str		d29, [x1]; b Lsw_read_dreg_ok
-+	str		d30, [x1]; b Lsw_read_dreg_ok
-+	str		d31, [x1]; b Lsw_read_dreg_ok
++	str		d0,  [x1]
++	b		Lsw_read_dreg_ok
++	str		d1,  [x1]
++	b		Lsw_read_dreg_ok
++	str		d2,  [x1]
++	b		Lsw_read_dreg_ok
++	str		d3,  [x1]
++	b		Lsw_read_dreg_ok
++	str		d4,  [x1]
++	b		Lsw_read_dreg_ok
++	str		d5,  [x1]
++	b		Lsw_read_dreg_ok
++	str		d6,  [x1]
++	b		Lsw_read_dreg_ok
++	str		d7,  [x1]
++	b		Lsw_read_dreg_ok
++	str		d8,  [x1]
++	b		Lsw_read_dreg_ok
++	str		d9,  [x1]
++	b		Lsw_read_dreg_ok
++	str		d10, [x1]
++	b		Lsw_read_dreg_ok
++	str		d11, [x1]
++	b		Lsw_read_dreg_ok
++	str		d12, [x1]
++	b		Lsw_read_dreg_ok
++	str		d13, [x1]
++	b		Lsw_read_dreg_ok
++	str		d14, [x1]
++	b		Lsw_read_dreg_ok
++	str		d15, [x1]
++	b		Lsw_read_dreg_ok
++	str		d16, [x1]
++	b		Lsw_read_dreg_ok
++	str		d17, [x1]
++	b		Lsw_read_dreg_ok
++	str		d18, [x1]
++	b		Lsw_read_dreg_ok
++	str		d19, [x1]
++	b		Lsw_read_dreg_ok
++	str		d20, [x1]
++	b		Lsw_read_dreg_ok
++	str		d21, [x1]
++	b		Lsw_read_dreg_ok
++	str		d22, [x1]
++	b		Lsw_read_dreg_ok
++	str		d23, [x1]
++	b		Lsw_read_dreg_ok
++	str		d24, [x1]
++	b		Lsw_read_dreg_ok
++	str		d25, [x1]
++	b		Lsw_read_dreg_ok
++	str		d26, [x1]
++	b		Lsw_read_dreg_ok
++	str		d27, [x1]
++	b		Lsw_read_dreg_ok
++	str		d28, [x1]
++	b		Lsw_read_dreg_ok
++	str		d29, [x1]
++	b		Lsw_read_dreg_ok
++	str		d30, [x1]
++	b		Lsw_read_dreg_ok
++	str		d31, [x1]
++	b		Lsw_read_dreg_ok
 +Lsw_read_dreg_ok:
 +	mov		w0, #1
 +	ret
@@ -755,38 +817,70 @@ index 51ab98c..814ce0d 100644
 +	br		x2
 +	.align 3
 +Lsw_write_dreg_tbl:
-+	fmov	d0,  x1; b Lsw_write_dreg_ok
-+	fmov	d1,  x1; b Lsw_write_dreg_ok
-+	fmov	d2,  x1; b Lsw_write_dreg_ok
-+	fmov	d3,  x1; b Lsw_write_dreg_ok
-+	fmov	d4,  x1; b Lsw_write_dreg_ok
-+	fmov	d5,  x1; b Lsw_write_dreg_ok
-+	fmov	d6,  x1; b Lsw_write_dreg_ok
-+	fmov	d7,  x1; b Lsw_write_dreg_ok
-+	fmov	d8,  x1; b Lsw_write_dreg_ok
-+	fmov	d9,  x1; b Lsw_write_dreg_ok
-+	fmov	d10, x1; b Lsw_write_dreg_ok
-+	fmov	d11, x1; b Lsw_write_dreg_ok
-+	fmov	d12, x1; b Lsw_write_dreg_ok
-+	fmov	d13, x1; b Lsw_write_dreg_ok
-+	fmov	d14, x1; b Lsw_write_dreg_ok
-+	fmov	d15, x1; b Lsw_write_dreg_ok
-+	fmov	d16, x1; b Lsw_write_dreg_ok
-+	fmov	d17, x1; b Lsw_write_dreg_ok
-+	fmov	d18, x1; b Lsw_write_dreg_ok
-+	fmov	d19, x1; b Lsw_write_dreg_ok
-+	fmov	d20, x1; b Lsw_write_dreg_ok
-+	fmov	d21, x1; b Lsw_write_dreg_ok
-+	fmov	d22, x1; b Lsw_write_dreg_ok
-+	fmov	d23, x1; b Lsw_write_dreg_ok
-+	fmov	d24, x1; b Lsw_write_dreg_ok
-+	fmov	d25, x1; b Lsw_write_dreg_ok
-+	fmov	d26, x1; b Lsw_write_dreg_ok
-+	fmov	d27, x1; b Lsw_write_dreg_ok
-+	fmov	d28, x1; b Lsw_write_dreg_ok
-+	fmov	d29, x1; b Lsw_write_dreg_ok
-+	fmov	d30, x1; b Lsw_write_dreg_ok
-+	fmov	d31, x1; b Lsw_write_dreg_ok
++	fmov	d0,  x1
++	b		Lsw_write_dreg_ok
++	fmov	d1,  x1
++	b		Lsw_write_dreg_ok
++	fmov	d2,  x1
++	b		Lsw_write_dreg_ok
++	fmov	d3,  x1
++	b		Lsw_write_dreg_ok
++	fmov	d4,  x1
++	b		Lsw_write_dreg_ok
++	fmov	d5,  x1
++	b		Lsw_write_dreg_ok
++	fmov	d6,  x1
++	b		Lsw_write_dreg_ok
++	fmov	d7,  x1
++	b		Lsw_write_dreg_ok
++	fmov	d8,  x1
++	b		Lsw_write_dreg_ok
++	fmov	d9,  x1
++	b		Lsw_write_dreg_ok
++	fmov	d10, x1
++	b		Lsw_write_dreg_ok
++	fmov	d11, x1
++	b		Lsw_write_dreg_ok
++	fmov	d12, x1
++	b		Lsw_write_dreg_ok
++	fmov	d13, x1
++	b		Lsw_write_dreg_ok
++	fmov	d14, x1
++	b		Lsw_write_dreg_ok
++	fmov	d15, x1
++	b		Lsw_write_dreg_ok
++	fmov	d16, x1
++	b		Lsw_write_dreg_ok
++	fmov	d17, x1
++	b		Lsw_write_dreg_ok
++	fmov	d18, x1
++	b		Lsw_write_dreg_ok
++	fmov	d19, x1
++	b		Lsw_write_dreg_ok
++	fmov	d20, x1
++	b		Lsw_write_dreg_ok
++	fmov	d21, x1
++	b		Lsw_write_dreg_ok
++	fmov	d22, x1
++	b		Lsw_write_dreg_ok
++	fmov	d23, x1
++	b		Lsw_write_dreg_ok
++	fmov	d24, x1
++	b		Lsw_write_dreg_ok
++	fmov	d25, x1
++	b		Lsw_write_dreg_ok
++	fmov	d26, x1
++	b		Lsw_write_dreg_ok
++	fmov	d27, x1
++	b		Lsw_write_dreg_ok
++	fmov	d28, x1
++	b		Lsw_write_dreg_ok
++	fmov	d29, x1
++	b		Lsw_write_dreg_ok
++	fmov	d30, x1
++	b		Lsw_write_dreg_ok
++	fmov	d31, x1
++	b		Lsw_write_dreg_ok
 +Lsw_write_dreg_ok:
 +	mov		w0, #1
 +	ret
@@ -1590,7 +1684,34 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 index c61d7c2..bd5807d 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -1262,6 +1262,21 @@
+@@ -168,7 +168,7 @@
+ static void handle_bti_fail(arm_saved_state_t *state, uint64_t esr);
+ extern kern_return_t arm_fast_fault(pmap_t, vm_map_address_t, vm_prot_t, bool, bool);
+ 
+-static void handle_uncategorized(arm_saved_state_t *);
++static void handle_uncategorized(arm_saved_state_t *, arm_neon_saved_state64_t *);
+ 
+ static void handle_kernel_breakpoint(arm_saved_state_t *, uint64_t);
+ 
+@@ -1095,7 +1095,7 @@
+ 			break;
+ 		}
+ #endif /* CONFIG_XNUPOST */
+-		handle_uncategorized(&context->ss);
++		handle_uncategorized(&context->ss, (is_user && is_saved_state64(state)) ? neon_state64(&context->ns) : NULL);
+ 		break;
+ 
+ 	case ESR_EC_SP_ALIGN:
+@@ -1200,7 +1200,7 @@
+ 		__builtin_unreachable();
+ 
+ 	default:
+-		handle_uncategorized(state);
++		handle_uncategorized(state, (is_user && is_saved_state64(state)) ? neon_state64(&context->ns) : NULL);
+ 	}
+ 
+ #ifdef CONFIG_XNUPOST
+@@ -1262,20 +1262,595 @@
  	}
  }
  
@@ -1598,6 +1719,29 @@ index c61d7c2..bd5807d 100644
 +TUNABLE(uint32_t, arm82_sw_pac_patch_enabled, "nabu-pac-patch", 1);
 +uint32_t arm82_sw_pac_patch_active = 0;
 +uint64_t arm82_sw_pac_patched_count = 0;
++uint64_t arm82_sw_fjcvtzs_count = 0;
++uint64_t arm82_sw_frintts_count = 0;
++uint64_t arm82_sw_eor3_count = 0;
++uint32_t arm82_sw_fjcvtzs_last_insn = 0;
++uint64_t arm82_sw_fjcvtzs_last_bits = 0;
++uint32_t arm82_sw_fjcvtzs_last_res = 0;
++uint32_t arm82_sw_fjcvtzs_last_cpsr = 0;
++
++static inline void
++arm82_ns64_read_q(const arm_neon_saved_state64_t *ns64, unsigned int r, uint64_t *lo, uint64_t *hi)
++{
++	uint64_t tmp[2];
++	memcpy(tmp, &ns64->v.q[r & 31U], sizeof(tmp));
++	*lo = tmp[0];
++	*hi = tmp[1];
++}
++
++static inline void
++arm82_ns64_write_q(arm_neon_saved_state64_t *ns64, unsigned int r, uint64_t lo, uint64_t hi)
++{
++	uint64_t tmp[2] = { lo, hi };
++	memcpy(&ns64->v.q[r & 31U], tmp, sizeof(tmp));
++}
 +
 +void
 +arm82_sw_pac_activate_patching(void)
@@ -1612,7 +1756,16 @@ index c61d7c2..bd5807d 100644
  /*
   * Uncategorized exceptions are a catch-all for general execution errors.
   * ARM64_TODO: For now, we assume this is for undefined instruction exceptions.
-@@ -1276,6 +1291,488 @@ handle_uncategorized(arm_saved_state_t *state)
+  */
+ static void
+-handle_uncategorized(arm_saved_state_t *state)
++handle_uncategorized(arm_saved_state_t *state, arm_neon_saved_state64_t *ns64)
+ {
++	(void)ns64;
+ 	exception_type_t           exception = EXC_BAD_INSTRUCTION;
+ 	mach_exception_data_type_t codes[2]  = {EXC_ARM_UNDEFINED};
+ 	mach_msg_type_number_t     numcodes  = 2;
+ 	uint32_t                   instr     = 0;
  
  	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
  
@@ -1726,7 +1879,7 @@ index c61d7c2..bd5807d 100644
 +		}
 +		/* 7. SB (0xD50330FF) -> dsb sy; isb */
 +		else if (insn == 0xD50330FFU) {
-+			__asm__ volatile("dsb sy; isb" ::: "memory");
++			__asm__ volatile("dsb sy\nisb" ::: "memory");
 +			handled = true;
 +		}
 +		/* 8. MRS/MSR Xt, DIT & S3_5_C15_C2_6 -> RAZ/WI */
@@ -1747,9 +1900,32 @@ index c61d7c2..bd5807d 100644
 +		}
 +		/* 10. FEAT_SHA3 EOR3.16B / BCAX.16B */
 +		else if ((insn & 0xFFC08000U) == 0xCE000000U) {
-+			extern int arm82_sw_emul_eor3_bcax(uint32_t);
-+			if (arm82_sw_emul_eor3_bcax(insn)) {
++			if (ns64 != NULL) {
++				unsigned int rd = insn & 0x1FU;
++				unsigned int rn = (insn >> 5) & 0x1FU;
++				unsigned int ra = (insn >> 10) & 0x1FU;
++				unsigned int rm = (insn >> 16) & 0x1FU;
++				bool is_bcax = ((insn >> 21) & 1U) != 0U;
++				uint64_t n0, n1, m0, m1, a0, a1, d0, d1;
++				arm82_ns64_read_q(ns64, rn, &n0, &n1);
++				arm82_ns64_read_q(ns64, rm, &m0, &m1);
++				arm82_ns64_read_q(ns64, ra, &a0, &a1);
++				if (is_bcax) {
++					d0 = n0 ^ (m0 & ~a0);
++					d1 = n1 ^ (m1 & ~a1);
++				} else {
++					d0 = n0 ^ m0 ^ a0;
++					d1 = n1 ^ m1 ^ a1;
++				}
++				arm82_ns64_write_q(ns64, rd, d0, d1);
++				os_atomic_inc(&arm82_sw_eor3_count, relaxed);
 +				handled = true;
++			} else {
++				extern int arm82_sw_emul_eor3_bcax(uint32_t);
++				if (arm82_sw_emul_eor3_bcax(insn)) {
++					os_atomic_inc(&arm82_sw_eor3_count, relaxed);
++					handled = true;
++				}
 +			}
 +		}
 +		/* 11. FEAT_LRCPC2 LDAPUR* / STLUR* (ARMv8.4-RCPC unscaled load-acquire / store-release) */
@@ -1818,7 +1994,15 @@ index c61d7c2..bd5807d 100644
 +			unsigned int rd = insn & 0x1FU;
 +			unsigned int rn = (insn >> 5) & 0x1FU;
 +			uint64_t bits = 0ULL;
-+			if (arm82_sw_read_dreg(rn, &bits)) {
++			bool got_bits = false;
++			if (ns64 != NULL) {
++				uint64_t hi_unused = 0ULL;
++				arm82_ns64_read_q(ns64, rn, &bits, &hi_unused);
++				got_bits = true;
++			} else {
++				got_bits = (arm82_sw_read_dreg(rn, &bits) != 0);
++			}
++			if (got_bits) {
 +				bool sign = (bits >> 63) != 0ULL;
 +				uint32_t exp = (uint32_t)((bits >> 52) & 0x7FFU);
 +				uint64_t frac = bits & 0x000FFFFFFFFFFFFFULL;
@@ -1848,6 +2032,11 @@ index c61d7c2..bd5807d 100644
 +				SW_PAC_SET(rd, (uint64_t)res, false);
 +				new_cpsr = (ss64->cpsr & ~0xF0000000U) | (exact ? 0x40000000U : 0U);
 +				write_cpsr = true;
++				os_atomic_inc(&arm82_sw_fjcvtzs_count, relaxed);
++				arm82_sw_fjcvtzs_last_insn = insn;
++				arm82_sw_fjcvtzs_last_bits = bits;
++				arm82_sw_fjcvtzs_last_res = res;
++				arm82_sw_fjcvtzs_last_cpsr = new_cpsr;
 +				handled = true;
 +			}
 +		}
@@ -1864,7 +2053,17 @@ index c61d7c2..bd5807d 100644
 +			unsigned int rd = insn & 0x1FU;
 +			uint64_t bits = 0ULL;
 +			uint32_t fpcr = 0U;
-+			if (arm82_sw_read_dreg(rn, &bits) && (!is_exact || arm82_sw_read_fpcr(&fpcr))) {
++			bool got_inputs = false;
++			if (ns64 != NULL) {
++				uint64_t hi_unused = 0ULL;
++				arm82_ns64_read_q(ns64, rn, &bits, &hi_unused);
++				fpcr = ns64->fpcr;
++				got_inputs = true;
++			} else {
++				got_inputs = (arm82_sw_read_dreg(rn, &bits) != 0) &&
++				    (!is_exact || (arm82_sw_read_fpcr(&fpcr) != 0));
++			}
++			if (got_inputs) {
 +				uint32_t rmode = is_exact ? ((fpcr >> 22) & 3U) : 3U;
 +				uint64_t out_of_range = is_64
 +				    ? (is_double ? 0xC3E0000000000000ULL : 0xDF000000ULL)
@@ -1970,10 +2169,18 @@ index c61d7c2..bd5807d 100644
 +						}
 +					}
 +				}
-+				if (arm82_sw_write_dreg(rd, out_bits)) {
++				if (ns64 != NULL) {
++					arm82_ns64_write_q(ns64, rd, out_bits, 0ULL);
++					if (is_exact && inexact) {
++						ns64->fpsr |= 0x10U;
++					}
++					os_atomic_inc(&arm82_sw_frintts_count, relaxed);
++					handled = true;
++				} else if (arm82_sw_write_dreg(rd, out_bits)) {
 +					if (is_exact && inexact) {
 +						(void)arm82_sw_or_fpsr(0x10U);
 +					}
++					os_atomic_inc(&arm82_sw_frintts_count, relaxed);
 +					handled = true;
 +				}
 +			}
@@ -2036,12 +2243,12 @@ index c61d7c2..bd5807d 100644
 +		/* 14. FEAT_ECV CNTVCTSS_EL0 (0xD53BE0C0) / CNTPCTSS_EL0 (0xD53BE0A0) */
 +		else if ((insn & 0xFFFFFFE0U) == 0xD53BE0C0U) {
 +			uint64_t cnt = 0;
-+			__asm__ volatile("isb; mrs %0, CNTVCT_EL0" : "=r"(cnt));
++			__asm__ volatile("isb\nmrs %0, CNTVCT_EL0" : "=r"(cnt));
 +			SW_PAC_SET(insn & 0x1FU, cnt, false);
 +			handled = true;
 +		} else if ((insn & 0xFFFFFFE0U) == 0xD53BE0A0U) {
 +			uint64_t cnt = 0;
-+			__asm__ volatile("isb; mrs %0, CNTPCT_EL0" : "=r"(cnt));
++			__asm__ volatile("isb\nmrs %0, CNTPCT_EL0" : "=r"(cnt));
 +			SW_PAC_SET(insn & 0x1FU, cnt, false);
 +			handled = true;
 +		}
