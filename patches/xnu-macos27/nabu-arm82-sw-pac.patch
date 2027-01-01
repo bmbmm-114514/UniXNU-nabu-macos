@@ -238,7 +238,7 @@ index 51ab98c..814ce0d 100644
  	retab
  #else
  	ret
-@@ -2931,3 +2970,1054 @@ Lpanic_lockdown_record_debug_data_done:
+@@ -2931,3 +2970,1142 @@ Lpanic_lockdown_record_debug_data_done:
  //#include	"globals_asm.h"
  
  /* vim: set ts=4: */
@@ -735,6 +735,94 @@ index 51ab98c..814ce0d 100644
 +	ret
 +Lsw_read_dreg_fail:
 +	mov		w0, #0
++	ret
++
++/*
++ * Pure ARMv8.0 helper to write live FP/SIMD double register d0..d31 from x1
++ * (zeroing upper 64 bits of v0..v31; for single-precision pass zero-extended uint32_t).
++ * Returns 1 on success, 0 if FP/SIMD is disabled in CPACR_EL1.
++ */
++	.text
++	.align 2
++	.globl EXT(arm82_sw_write_dreg)
++LEXT(arm82_sw_write_dreg)
++	ARM64_PROLOG
++	mrs		x2, CPACR_EL1
++	tbz		x2, #20, Lsw_write_dreg_fail
++	and		w0, w0, #0x1F
++	adr		x2, Lsw_write_dreg_tbl
++	add		x2, x2, x0, lsl #3
++	br		x2
++	.align 3
++Lsw_write_dreg_tbl:
++	fmov	d0,  x1; b Lsw_write_dreg_ok
++	fmov	d1,  x1; b Lsw_write_dreg_ok
++	fmov	d2,  x1; b Lsw_write_dreg_ok
++	fmov	d3,  x1; b Lsw_write_dreg_ok
++	fmov	d4,  x1; b Lsw_write_dreg_ok
++	fmov	d5,  x1; b Lsw_write_dreg_ok
++	fmov	d6,  x1; b Lsw_write_dreg_ok
++	fmov	d7,  x1; b Lsw_write_dreg_ok
++	fmov	d8,  x1; b Lsw_write_dreg_ok
++	fmov	d9,  x1; b Lsw_write_dreg_ok
++	fmov	d10, x1; b Lsw_write_dreg_ok
++	fmov	d11, x1; b Lsw_write_dreg_ok
++	fmov	d12, x1; b Lsw_write_dreg_ok
++	fmov	d13, x1; b Lsw_write_dreg_ok
++	fmov	d14, x1; b Lsw_write_dreg_ok
++	fmov	d15, x1; b Lsw_write_dreg_ok
++	fmov	d16, x1; b Lsw_write_dreg_ok
++	fmov	d17, x1; b Lsw_write_dreg_ok
++	fmov	d18, x1; b Lsw_write_dreg_ok
++	fmov	d19, x1; b Lsw_write_dreg_ok
++	fmov	d20, x1; b Lsw_write_dreg_ok
++	fmov	d21, x1; b Lsw_write_dreg_ok
++	fmov	d22, x1; b Lsw_write_dreg_ok
++	fmov	d23, x1; b Lsw_write_dreg_ok
++	fmov	d24, x1; b Lsw_write_dreg_ok
++	fmov	d25, x1; b Lsw_write_dreg_ok
++	fmov	d26, x1; b Lsw_write_dreg_ok
++	fmov	d27, x1; b Lsw_write_dreg_ok
++	fmov	d28, x1; b Lsw_write_dreg_ok
++	fmov	d29, x1; b Lsw_write_dreg_ok
++	fmov	d30, x1; b Lsw_write_dreg_ok
++	fmov	d31, x1; b Lsw_write_dreg_ok
++Lsw_write_dreg_ok:
++	mov		w0, #1
++	ret
++Lsw_write_dreg_fail:
++	mov		w0, #0
++	ret
++
++/*
++ * Pure ARMv8.0 helpers to read FPCR and OR bits into FPSR when FP/SIMD is enabled.
++ */
++	.text
++	.align 2
++	.globl EXT(arm82_sw_read_fpcr)
++LEXT(arm82_sw_read_fpcr)
++	ARM64_PROLOG
++	mrs		x2, CPACR_EL1
++	tbz		x2, #20, Lsw_fp_sysreg_fail
++	mrs		x2, fpcr
++	str		w2, [x0]
++	mov		w0, #1
++	ret
++Lsw_fp_sysreg_fail:
++	mov		w0, #0
++	ret
++
++	.text
++	.align 2
++	.globl EXT(arm82_sw_or_fpsr)
++LEXT(arm82_sw_or_fpsr)
++	ARM64_PROLOG
++	mrs		x2, CPACR_EL1
++	tbz		x2, #20, Lsw_fp_sysreg_fail
++	mrs		x2, fpsr
++	orr		w2, w2, w0
++	msr		fpsr, x2
++	mov		w0, #1
 +	ret
 +
 +#if !__ARM_KERNEL_PROTECT__
@@ -1524,7 +1612,7 @@ index c61d7c2..bd5807d 100644
  /*
   * Uncategorized exceptions are a catch-all for general execution errors.
   * ARM64_TODO: For now, we assume this is for undefined instruction exceptions.
-@@ -1276,6 +1291,361 @@ handle_uncategorized(arm_saved_state_t *state)
+@@ -1276,6 +1291,488 @@ handle_uncategorized(arm_saved_state_t *state)
  
  	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
  
@@ -1761,6 +1849,133 @@ index c61d7c2..bd5807d 100644
 +				new_cpsr = (ss64->cpsr & ~0xF0000000U) | (exact ? 0x40000000U : 0U);
 +				write_cpsr = true;
 +				handled = true;
++			}
++		}
++		/* 12b. FEAT_FRINTTS FRINT32Z/FRINT32X/FRINT64Z/FRINT64X (ARMv8.5-A) */
++		else if ((insn & 0xFFBE7C00U) == 0x1E284000U) {
++			extern int arm82_sw_read_dreg(unsigned int, uint64_t *);
++			extern int arm82_sw_write_dreg(unsigned int, uint64_t);
++			extern int arm82_sw_read_fpcr(uint32_t *);
++			extern int arm82_sw_or_fpsr(uint32_t);
++			bool is_double = ((insn >> 22) & 1U) != 0U;
++			bool is_64 = ((insn >> 16) & 1U) != 0U;
++			bool is_exact = ((insn >> 15) & 1U) != 0U;
++			unsigned int rn = (insn >> 5) & 0x1FU;
++			unsigned int rd = insn & 0x1FU;
++			uint64_t bits = 0ULL;
++			uint32_t fpcr = 0U;
++			if (arm82_sw_read_dreg(rn, &bits) && (!is_exact || arm82_sw_read_fpcr(&fpcr))) {
++				uint32_t rmode = is_exact ? ((fpcr >> 22) & 3U) : 3U;
++				uint64_t out_of_range = is_64
++				    ? (is_double ? 0xC3E0000000000000ULL : 0xDF000000ULL)
++				    : (is_double ? 0xC1E0000000000000ULL : 0xCF000000ULL);
++				bool sign;
++				uint32_t exp, exp_max;
++				uint64_t frac;
++				int32_t bias, frac_bits;
++				if (is_double) {
++					sign = (bits >> 63) != 0ULL;
++					exp = (uint32_t)((bits >> 52) & 0x7FFU);
++					frac = bits & 0x000FFFFFFFFFFFFFULL;
++					exp_max = 0x7FFU;
++					bias = 1023;
++					frac_bits = 52;
++				} else {
++					uint32_t b32 = (uint32_t)bits;
++					sign = (b32 >> 31) != 0U;
++					exp = (b32 >> 23) & 0xFFU;
++					frac = (uint64_t)(b32 & 0x007FFFFFU);
++					exp_max = 0xFFU;
++					bias = 127;
++					frac_bits = 23;
++				}
++				uint64_t zero_res = is_double ? ((uint64_t)sign << 63) : ((uint64_t)sign << 31);
++				uint64_t one_res = is_double
++				    ? (((uint64_t)sign << 63) | (1023ULL << 52))
++				    : (((uint64_t)sign << 31) | (127ULL << 23));
++				uint64_t out_bits;
++				bool inexact = false;
++				if (exp == exp_max) {
++					/* NaN or +/-Inf -> -2^(N-1) */
++					out_bits = out_of_range;
++				} else if (exp == 0U && frac == 0ULL) {
++					/* +/-0.0 -> preserve sign */
++					out_bits = zero_res;
++				} else if (exp == 0U) {
++					/* Subnormal: 0 < |val| < 2^(-bias+1) < 0.5 */
++					inexact = true;
++					if ((rmode == 1U && !sign) || (rmode == 2U && sign)) {
++						out_bits = one_res;
++					} else {
++						out_bits = zero_res;
++					}
++				} else {
++					int32_t e = (int32_t)exp - bias;
++					int32_t limit_exp = is_64 ? 63 : 31;
++					if (e >= limit_exp) {
++						/* >= +2^(N-1) or <= -2^(N-1): always -2^(N-1) */
++						out_bits = out_of_range;
++					} else if (e < 0) {
++						/* 0 < |val| < 1 */
++						bool round_up = false;
++						inexact = true;
++						if (rmode == 0U) {
++							round_up = (e == -1 && frac != 0ULL);
++						} else if (rmode == 1U) {
++							round_up = !sign;
++						} else if (rmode == 2U) {
++							round_up = sign;
++						}
++						out_bits = round_up ? one_res : zero_res;
++					} else if (e >= frac_bits) {
++						/* Exact integer already in (-2^(N-1), 2^(N-1)) */
++						out_bits = is_double ? bits : (uint64_t)(uint32_t)bits;
++					} else {
++						uint32_t shift = (uint32_t)(frac_bits - e);
++						uint64_t sig = (1ULL << frac_bits) | frac;
++						uint64_t frac_mask = (1ULL << shift) - 1ULL;
++						uint64_t rem = sig & frac_mask;
++						if (rem == 0ULL) {
++							out_bits = is_double ? bits : (uint64_t)(uint32_t)bits;
++						} else {
++							uint64_t half = 1ULL << (shift - 1U);
++							uint64_t int_lsb = (sig >> shift) & 1ULL;
++							bool round_up = false;
++							inexact = true;
++							if (rmode == 0U) {
++								round_up = (rem > half) || (rem == half && int_lsb != 0ULL);
++							} else if (rmode == 1U) {
++								round_up = !sign;
++							} else if (rmode == 2U) {
++								round_up = sign;
++							}
++							uint64_t rsig = sig & ~frac_mask;
++							if (round_up) {
++								rsig += (1ULL << shift);
++							}
++							if (rsig == (2ULL << frac_bits)) {
++								rsig >>= 1;
++								e += 1;
++							}
++							if (e >= limit_exp) {
++								/* Rounded to +2^(N-1) (clamp) or -2^(N-1) (exact) */
++								out_bits = out_of_range;
++							} else {
++								uint64_t new_exp = (uint64_t)(e + bias);
++								uint64_t new_frac = rsig & ((1ULL << frac_bits) - 1ULL);
++								out_bits = is_double
++								    ? (((uint64_t)sign << 63) | (new_exp << 52) | new_frac)
++								    : (((uint64_t)sign << 31) | (new_exp << 23) | new_frac);
++							}
++						}
++					}
++				}
++				if (arm82_sw_write_dreg(rd, out_bits)) {
++					if (is_exact && inexact) {
++						(void)arm82_sw_or_fpsr(0x10U);
++					}
++					handled = true;
++				}
 +			}
 +		}
 +		/* 13. FEAT_FlagM / FEAT_FlagM2 (CFINV, AXFLAG, XAFLAG, SETF8/16, RMIF) */
