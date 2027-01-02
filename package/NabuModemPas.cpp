@@ -29,6 +29,7 @@
 #include <string.h>
 
 extern "C" {
+#include "NabuHwLocks.h"
 #include "QcomGlink.h"
 #include "QcomMdt.h"
 #include "QcomQmp.h"
@@ -239,7 +240,6 @@ struct ModemState {
 };
 
 static ModemState *gModem = nullptr;
-static IOLock *gScmLock = nullptr;
 static IOLock *gScmBufLock = nullptr;
 static volatile uint32_t gStarted = 0;
 
@@ -412,7 +412,7 @@ static ScmReply scmCallEx(uint32_t fn, uint32_t arginfo,
         uint64_t session = 0;
         uint32_t resumes = 0;
 
-        IOLockLock(gScmLock);
+        nabu_scm_lock();
         for (;;) {
             register uint64_t x0 __asm__("x0") = curFn;
             register uint64_t x1 __asm__("x1") = arginfo;
@@ -445,7 +445,7 @@ static ScmReply scmCallEx(uint32_t fn, uint32_t arginfo,
             }
             break;
         }
-        IOLockUnlock(gScmLock);
+        nabu_scm_unlock();
 
         if (rep.timedOut) break;
         if (rep.transport == QCOM_SCM_V2_EBUSY) {
@@ -745,6 +745,11 @@ static bool rpmhSendTcs1(const uint32_t *addrs, const uint32_t *vals, unsigned c
         IOLog("NabuModem: RPMh %s invalid request (count=%u)\n", label, count);
         return false;
     }
+
+    struct Tcs1Guard {
+        Tcs1Guard() { nabu_rpmh_tcs1_lock(); }
+        ~Tcs1Guard() { nabu_rpmh_tcs1_unlock(); }
+    } tcs1Guard;
 
     // Exact 1:1 SM8150 RSC v1.7 polled sequence (verified in NativeAdrenoA6xxPower.cpp:598-667).
     const uint32_t tcsBase = kRscTcsOffset + kRscTcsIndex * 672u;
@@ -1995,9 +2000,8 @@ extern "C" void nabu_modem_probe(void) {
     if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL) != 0u) {
         return;
     }
-    gScmLock = IOLockAlloc();
     gScmBufLock = IOLockAlloc();
-    if (!gScmLock || !gScmBufLock) {
+    if (!gScmBufLock) {
         IOLog("NabuModem: IOLockAlloc failed\n");
         return;
     }

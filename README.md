@@ -4,7 +4,7 @@
 
 **Xiaomi Pad 5（`nabu`，Qualcomm SM8150 / Snapdragon 860，ARMv8.2-A）** 原生 **macOS 27.3（`26C5035r`，XNU `12377.121.6`，`arm64e`，4KB 页）** 移植仓库，基于 [**UniXNU**](https://github.com/UniXNU/UniXNU) 构建。
 
-> **状态概览（已真机验证至 `v70b`）**：系统已在 Xiaomi Pad 5（`fd85b529`）上实现原生 macOS 27.3 桌面启动与多项核心外设驱动实测：**11.34 GiB 可用内存**、**SM8150 DPU 5.0 三缓冲 120.00 Hz 硬件 VBlank + 独立硬件光标层**、**Adreno 640 硬件 IRQ 与 A2D 270° 旋转直出扫描**、**`NativeAdrenoMetal` + Turnip OOM 回收（Safari 零黑块）**、**WCN3990 原生 Wi-Fi（VHT80 866 Mbps）**、**PM8150B USB-PD/PPS + LN8000 33W 快充**、**EL1 Patch-on-First-Trap 软件 PAC 加速（2.4× CPU 提速）**、**`FEAT_SHA3`/`FEAT_SHA512` 完整模拟与用户态 16 KB 对齐（Electron/Chromium/V8 应用可用）**、以及 **原生 10 指直触式多点触控屏**。
+> **状态概览（已真机验证至 `v71h`）**：系统已在 Xiaomi Pad 5（`fd85b529`）上实现原生 macOS 27.3 桌面启动与多项核心外设驱动实测：**11.34 GiB 可用内存**、**SM8150 DPU 5.0 三缓冲 120.00 Hz 硬件 VBlank + 独立硬件光标层**、**Adreno 640 硬件 IRQ 与 A2D 270° 旋转直出扫描**、**`NativeAdrenoMetal` + Turnip OOM 回收（Safari 零黑块）**、**SM8150-AC Venus 硬件视频解码器 Phase 1+2（`PAS_ID=9` + HFI 4XX `SYS_INIT` 通过）**、**WCN3990 原生 Wi-Fi（VHT80 866 Mbps）**、**PM8150B USB-PD/PPS + LN8000 33W 快充**、**EL1 Patch-on-First-Trap 软件 PAC 加速（2.4× CPU 提速）**、**`FEAT_SHA3`/`FEAT_SHA512` 完整模拟与用户态 16 KB 对齐（Electron/Chromium/V8 应用可用）**、以及 **原生 10 指直触式多点触控屏**。
 
 ---
 
@@ -28,6 +28,7 @@ Apple 原厂 macOS 27.3（`26C5035r`）内核与预链接 kext 均为 **`arm64e`
 | 内存管理 | 已验证 | `v60` / `v60b` / `v61c` | 高低位 outside-memory 双区回收 **+1.49 GiB**，总可用 **`11.34 GiB`（`12,175,015,936` B / 12 GB）**，Adreno 640 `pmap_valid_page()` 支持 |
 | 显示（DPU 5.0） | 已验证 | `v54i` / `v56d` / `v59b` / `v61c` | 3 缓冲翻页，**120.00 Hz 硬件 VBlank IRQ**，Source-Split **独立硬件光标层（`DMA2`，120 Hz，0 underrun）**，macOS 27.3 `Slot 470/471` ABI 修复 |
 | GPU（Adreno 640） | 已验证 | `v53b` / `v54i` / `v56d` / `v61c` | **硬件 IRQ（SPI 300）**，**32 个 GPU client slots**，**A2D 270° 硬件旋转直出扫描（`4.48 ms`）**，`pmap_valid_page` 检查与 uncached blit 回退 |
+| 视频解码（Venus） | Phase 1+2 已验证 | `v71h` | `nabu-video=3`，`WRAPPER_HW_VERSION=0x5010002f`，`apps_smmu` V2 `SID 0x2300/0x60`（`cb=54`），`PAS_ID=9` 小米签名 `venus.mbn`，HFI 4XX `SYS_INIT` 通过 |
 | Wi-Fi（WCN3990） | 已验证 | `v52d` / `v53b` | SM8150 原生 macOS 27.3 Wi-Fi，WPA2/DHCP/SSH/HTTP/HTTPS 实测，**VHT80 866 Mbps**，延迟 **`~4 ms` RTT**，下行 **`12.5 MB/s`** |
 | 充电与电源 | 已验证 | `v55c` / `v56d` | PM8150B **USB-PD 3.0 PPS** + **LN8000 2:1 电荷泵（33W 快充，`~30W` 输入、`+3.5A` 净充电流）**，电量 1% 抖动滤波，`NabuButtons` 消抖 |
 | 触控输入 | 已验证 | `v62` / `v63` | 原生 macOS 27.3（`Mac17,11`）**10 指 `0x0D/0x04` 直触式多点触控屏**（`displayUUID == IOMFBUUID` 配对 + 270° 横屏缩放），保留 `nabu-touch-mode=0` 鼠标+手势回退 |
@@ -36,6 +37,11 @@ Apple 原厂 macOS 27.3（`26C5035r`）内核与预链接 kext 均为 **`arm64e`
 ---
 
 ## 真机验证里程碑（Changelog & Verified Builds）
+
+### `v71h` — SM8150-AC Venus 硬件视频解码器 Phase 1 + Phase 2 验证通过
+- 新增 [`package/NabuHwLocks.{h,cpp}`](package/NabuHwLocks.h)、[`package/Sm8150VideoCc.{h,c}`](package/Sm8150VideoCc.h)、[`package/NabuVenusHfi.{h,c}`](package/NabuVenusHfi.h) 与 [`package/NabuVideoProbe.{h,cpp}`](package/NabuVideoProbe.h)，并在 `NabuModemPas.cpp`/`NabuWifiWlfw.cpp` 中统一接入 SCM、RPMh TCS 1 与 `apps_smmu` 共享硬件锁。
+- 配套新增宿主单元测试 [`tools/test_sm8150_videocc.c`](tools/test_sm8150_videocc.c) 与 [`tools/test_nabu_venus_hfi.c`](tools/test_nabu_venus_hfi.c)，接入 [`scripts/build-nabu-macos27-peripherals.py`](scripts/build-nabu-macos27-peripherals.py) 与 [`package/SourceStorage.cpp`](package/SourceStorage.cpp)。
+- 真机实测（`nabu-video=3`）：RPMh TCS 1 `mmcx.lvl` + `MM3`/`MM2`、`Sm8150VideoCc` Trion PLL + `VENUS`/`VCODEC0` GDSC、`WRAPPER_HW_VERSION=0x5010002f`、`apps_smmu` V2 `SID 0x2300/0x60` `cb=54`、TrustZone `PAS_ID=9` 小米签名 `venus.mbn` 启动成功，HFI 4XX 1 MiB 共享队列 `SYS_INIT` 返回 `err=0x0 props=75 intr=0x4 fw=14:VIDEO.IR.1.2-00045-PROD-1`，零 900E / 零 Wi-Fi 冲突。
 
 ### `v70b` — GPU VA 槽位重平衡（`ControlCenter` 96 MiB × 4 与常规槽位 32 MiB）
 - 在 [`gpu/upstream/Adreno6xx/NativeAdrenoPublish.cpp`](gpu/upstream/Adreno6xx/NativeAdrenoPublish.cpp) 中重平衡 GPU VA 窗口（总区间 `0x20000000..0xFE000000`）：`ControlCenter`/`SystemUIServer`/`System Settings`/`Finder`/`Dock` 分配至 `slots 6..9`（**96 MiB × 4**），常规客户端提升至 `slots 10..31`（**32 MiB × 22**），保留 Electron/Chromium/GPU Helper 专属 `slots 4..5`（**256 MiB × 2**）；同步调整 `WindowServer`（896 MiB）、`Safari`（128 MiB）与 `iconservicesagen`（160 MiB）。

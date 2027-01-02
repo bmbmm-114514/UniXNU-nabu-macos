@@ -24,6 +24,7 @@
 #include <string.h>
 
 extern "C" {
+#include "NabuHwLocks.h"
 #include "QcomRpmh.h"
 #include "QcomScm.h"
 
@@ -745,7 +746,7 @@ static bool step9CalReport(WlfwState *s) {
 }
 
 // ---- Phase B Steps 11..15 ----
-static bool step11AppsSmmu() {
+static bool step11AppsSmmuLocked() {
     IOLog("NabuWifi: [11] apps_smmu BEGIN\n");
     // ARM SMMUv2 GR0/GR1/CB offsets (matching NabuUsbXhci.cpp:208-372 & NabuUsbSmmu.h)
     constexpr uint32_t kIdr0      = 0x0020u;
@@ -937,6 +938,13 @@ static bool step11AppsSmmu() {
     IOLog("NabuWifi: [11] apps_smmu SID=0x%04x/0x%04x smr[%u]=0x%08x(reused=%u) s2cr=0x%08x bank=%u sctlr=0x%08x gfsr=0x%08x l1=0x%llx ok=%u\n",
           kWcn3990Sid, kWcn3990Sid | 1u, slot, rbSmr, reusedSmr ? 1u : 0u, rbS2cr, bank, rbSctlr, gfsr,
           (unsigned long long)tablePa, ok ? 1u : 0u);
+    return ok;
+}
+
+static bool step11AppsSmmu() {
+    nabu_apps_smmu_lock();
+    const bool ok = step11AppsSmmuLocked();
+    nabu_apps_smmu_unlock();
     return ok;
 }
 

@@ -220,19 +220,42 @@ def main():
         raise SystemExit('NabuPower.c failed:\n' + res_pwr.stdout[-6000:])
     target.check_object(pwr_obj.read_bytes(), 'NabuPower.c')
 
-    # 2. NabuFastCharge.cpp (pure C++ helper, no OSMetaClass / __mod_init_func)
+    # 1c. Sm8150VideoCc.c (SM8150 GCC video + VIDEOCC clock/power domain controller)
+    vcc_src = pkg / 'Sm8150VideoCc.c'
+    require(vcc_src.is_file(), f'Missing {vcc_src}')
+    vcc_obj = out / 'Sm8150VideoCc.o'
+    vcc_cmd = build.compile_command(c_rec, vcc_src, vcc_obj, ['-I', str(pkg)], ['-DXNU_TARGET_OS_OSX=1'])
+    res_vcc = subprocess.run(vcc_cmd, cwd=c_rec['directory'], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    (out / 'Sm8150VideoCc.log').write_text(res_vcc.stdout, encoding='utf-8')
+    if res_vcc.returncode:
+        raise SystemExit('Sm8150VideoCc.c failed:\n' + res_vcc.stdout[-6000:])
+    target.check_object(vcc_obj.read_bytes(), 'Sm8150VideoCc.c')
+
+    # 1d. NabuVenusHfi.c (SM8150 Venus 4.x HFI 4XX queue engine & packet codec)
+    vhfi_src = pkg / 'NabuVenusHfi.c'
+    require(vhfi_src.is_file(), f'Missing {vhfi_src}')
+    vhfi_obj = out / 'NabuVenusHfi.o'
+    vhfi_cmd = build.compile_command(c_rec, vhfi_src, vhfi_obj, ['-I', str(pkg)], ['-DXNU_TARGET_OS_OSX=1'])
+    res_vhfi = subprocess.run(vhfi_cmd, cwd=c_rec['directory'], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    (out / 'NabuVenusHfi.log').write_text(res_vhfi.stdout, encoding='utf-8')
+    if res_vhfi.returncode:
+        raise SystemExit('NabuVenusHfi.c failed:\n' + res_vhfi.stdout[-6000:])
+    target.check_object(vhfi_obj.read_bytes(), 'NabuVenusHfi.c')
+
+    # 2. Pure C++ helpers (no OSMetaClass / __mod_init_func)
     common_flags = ['-DXNU_TARGET_OS_OSX=1', '-Wno-missing-designated-field-initializers']
-    late_objs = [geni_obj, pwr_obj]
-    fc_src = pkg / 'NabuFastCharge.cpp'
-    require(fc_src.is_file(), f'Missing {fc_src}')
-    fc_obj = out / 'NabuFastCharge.o'
-    fc_cmd = build.compile_command(cpp_rec, fc_src, fc_obj, ['-I', str(pkg)], common_flags)
-    r = subprocess.run(fc_cmd, cwd=cpp_rec['directory'], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    (out / 'NabuFastCharge.log').write_text(r.stdout, encoding='utf-8')
-    if r.returncode:
-        raise SystemExit('NabuFastCharge.cpp failed:\n' + r.stdout[-6000:])
-    target.check_object(fc_obj.read_bytes(), 'NabuFastCharge.cpp')
-    late_objs.append(fc_obj)
+    late_objs = [geni_obj, pwr_obj, vcc_obj, vhfi_obj]
+    for helper_stem in ('NabuFastCharge', 'NabuHwLocks', 'NabuVideoProbe'):
+        h_src = pkg / f'{helper_stem}.cpp'
+        require(h_src.is_file(), f'Missing {h_src}')
+        h_obj = out / f'{helper_stem}.o'
+        h_cmd = build.compile_command(cpp_rec, h_src, h_obj, ['-I', str(pkg)], common_flags)
+        r = subprocess.run(h_cmd, cwd=cpp_rec['directory'], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        (out / f'{helper_stem}.log').write_text(r.stdout, encoding='utf-8')
+        if r.returncode:
+            raise SystemExit(f'{helper_stem}.cpp failed:\n' + r.stdout[-6000:])
+        target.check_object(h_obj.read_bytes(), f'{helper_stem}.cpp')
+        late_objs.append(h_obj)
 
     # 3. NabuBacklight.cpp & NabuBattery.cpp
     for stem in ('NabuBacklight', 'NabuBattery'):

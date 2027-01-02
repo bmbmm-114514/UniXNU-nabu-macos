@@ -19,6 +19,7 @@ extern "C" bool native_source_root_policies_load(void);
 extern "C" volatile uint32_t native_ufs_root_step;
 extern "C" const char *volatile native_ufs_root_failure;
 extern "C" void nabu_power_install(void);
+extern "C" void nabu_video_probe_init(void);
 
 // NativeUfs polls the optional board diagnostic during window reads.
 extern "C" __attribute__((weak)) void boot_progress_poll(void) {}
@@ -55,6 +56,7 @@ extern "C" void native_source_storage_start(void)
     attempted = true;
     printf("SourceStorage: nabu SM8150 storage bootstrap starting\n");
     nabu_power_install();
+    nabu_video_probe_init();
 
     OSReturn status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOStorageFamily");
     if (status != kOSReturnSuccess)
