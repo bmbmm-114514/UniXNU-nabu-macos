@@ -4,7 +4,7 @@
 
 **Xiaomi Pad 5（`nabu`，Qualcomm SM8150 / Snapdragon 860，ARMv8.2-A）** 原生 **macOS 27.3（`26C5035r`，XNU `12377.121.6`，`arm64e`，4KB 页）** 移植仓库，基于 [**UniXNU**](https://github.com/UniXNU/UniXNU) 构建。
 
-> **状态概览（已真机验证至 `v69b`）**：系统已在 Xiaomi Pad 5（`fd85b529`）上实现原生 macOS 27.3 桌面启动与多项核心外设驱动实测：**11.34 GiB 可用内存**、**SM8150 DPU 5.0 三缓冲 120.00 Hz 硬件 VBlank + 独立硬件光标层**、**Adreno 640 硬件 IRQ 与 A2D 270° 旋转直出扫描**、**`NativeAdrenoMetal` + Turnip OOM 回收（Safari 零黑块）**、**WCN3990 原生 Wi-Fi（VHT80 866 Mbps）**、**PM8150B USB-PD/PPS + LN8000 33W 快充**、**EL1 Patch-on-First-Trap 软件 PAC 加速（2.4× CPU 提速）**、**`FEAT_SHA3`/`FEAT_SHA512` 完整模拟与用户态 16 KB 对齐（Electron/Chromium/V8 应用可用）**、以及 **原生 10 指直触式多点触控屏**。
+> **状态概览（已真机验证至 `v70`）**：系统已在 Xiaomi Pad 5（`fd85b529`）上实现原生 macOS 27.3 桌面启动与多项核心外设驱动实测：**11.34 GiB 可用内存**、**SM8150 DPU 5.0 三缓冲 120.00 Hz 硬件 VBlank + 独立硬件光标层**、**Adreno 640 硬件 IRQ 与 A2D 270° 旋转直出扫描**、**`NativeAdrenoMetal` + Turnip OOM 回收（Safari 零黑块）**、**WCN3990 原生 Wi-Fi（VHT80 866 Mbps）**、**PM8150B USB-PD/PPS + LN8000 33W 快充**、**EL1 Patch-on-First-Trap 软件 PAC 加速（2.4× CPU 提速）**、**`FEAT_SHA3`/`FEAT_SHA512` 完整模拟与用户态 16 KB 对齐（Electron/Chromium/V8 应用可用）**、以及 **原生 10 指直触式多点触控屏**。
 
 ---
 
@@ -36,6 +36,10 @@ Apple 原厂 macOS 27.3（`26C5035r`）内核与预链接 kext 均为 **`arm64e`
 ---
 
 ## 真机验证里程碑（Changelog & Verified Builds）
+
+### `v70` — Electron/Chromium/第三方 GPU Helper 256 MiB VA 槽位扩容
+- 在 [`gpu/upstream/Adreno6xx/NativeAdrenoPublish.cpp`](gpu/upstream/Adreno6xx/NativeAdrenoPublish.cpp) 中将 GPU VA 槽位 `slots 4..5` 扩容至 **256 MiB × 2**，定向分配给 Electron/Chromium/第三方 GPU Helper（`Helper`/`GPU`/`Electron`/`Chrome`/`Chromium`/`Code`/`DeepSeek`）；将 `System Settings`/`Finder`/`Dock` 移至 `slots 6..7`（128 MiB × 2），常规客户端使用 `slots 8..31`（26 MiB × 24，总区间 `0x20000000..0xFF000000`）。
+- 真机验证 `DeepSeek Harness` 默认 Adreno 640 Metal GPU 渲染，零 OOM / 零 `AttachmentFormats` 报错。
 
 ### `v69b` — `FEAT_SHA3`/`FEAT_SHA512` 完整模拟与用户态 16 KB 对齐
 - 在 [`patches/xnu-macos27/nabu-arm82-sw-pac.patch`](patches/xnu-macos27/nabu-arm82-sw-pac.patch) 中补齐完整 `FEAT_SHA3`（`EOR3`/`BCAX`/`XAR`/`RAX1`）与 `FEAT_SHA512`（`SHA512H`/`H2`/`SU0`/`SU1`）模拟。
