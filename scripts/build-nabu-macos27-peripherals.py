@@ -231,43 +231,52 @@ def main():
         raise SystemExit('Sm8150VideoCc.c failed:\n' + res_vcc.stdout[-6000:])
     target.check_object(vcc_obj.read_bytes(), 'Sm8150VideoCc.c')
 
-    # 1d. NabuVenusHfi.c (SM8150 Venus 4.x HFI 4XX queue engine & packet codec)
-    vhfi_src = pkg / 'NabuVenusHfi.c'
-    require(vhfi_src.is_file(), f'Missing {vhfi_src}')
-    vhfi_obj = out / 'NabuVenusHfi.o'
-    vhfi_cmd = build.compile_command(c_rec, vhfi_src, vhfi_obj, ['-I', str(pkg)], ['-DXNU_TARGET_OS_OSX=1'])
-    res_vhfi = subprocess.run(vhfi_cmd, cwd=c_rec['directory'], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    (out / 'NabuVenusHfi.log').write_text(res_vhfi.stdout, encoding='utf-8')
-    if res_vhfi.returncode:
-        raise SystemExit('NabuVenusHfi.c failed:\n' + res_vhfi.stdout[-6000:])
-    target.check_object(vhfi_obj.read_bytes(), 'NabuVenusHfi.c')
+    # 1d. NabuVenusHfi.c & NabuVenusSession.c (SM8150 Venus 4.x HFI 4XX queue & session codec)
+    c_extra_objs = []
+    for c_stem in ('NabuVenusHfi', 'NabuVenusSession'):
+        c_src = pkg / f'{c_stem}.c'
+        require(c_src.is_file(), f'Missing {c_src}')
+        c_obj = out / f'{c_stem}.o'
+        c_cmd = build.compile_command(c_rec, c_src, c_obj, ['-I', str(pkg)], ['-DXNU_TARGET_OS_OSX=1'])
+        res_c = subprocess.run(c_cmd, cwd=c_rec['directory'], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        (out / f'{c_stem}.log').write_text(res_c.stdout, encoding='utf-8')
+        if res_c.returncode:
+            raise SystemExit(f'{c_stem}.c failed:\n' + res_c.stdout[-6000:])
+        target.check_object(c_obj.read_bytes(), f'{c_stem}.c')
+        c_extra_objs.append(c_obj)
 
     # 2. Pure C++ helpers (no OSMetaClass / __mod_init_func)
+    video_dir = pkg / 'video'
     common_flags = ['-DXNU_TARGET_OS_OSX=1', '-Wno-missing-designated-field-initializers']
-    late_objs = [geni_obj, pwr_obj, vcc_obj, vhfi_obj]
-    for helper_stem in ('NabuFastCharge', 'NabuHwLocks', 'NabuVideoProbe'):
-        h_src = pkg / f'{helper_stem}.cpp'
+    late_objs = [geni_obj, pwr_obj, vcc_obj] + c_extra_objs
+    for helper_rel in ('NabuFastCharge.cpp', 'NabuHwLocks.cpp', 'NabuVideoProbe.cpp',
+                       'NabuVenusMedia.cpp', 'video/VtHost.cpp'):
+        h_src = pkg / helper_rel
         require(h_src.is_file(), f'Missing {h_src}')
-        h_obj = out / f'{helper_stem}.o'
-        h_cmd = build.compile_command(cpp_rec, h_src, h_obj, ['-I', str(pkg)], common_flags)
+        h_stem = Path(helper_rel).stem
+        h_obj = out / f'{h_stem}.o'
+        h_cmd = build.compile_command(cpp_rec, h_src, h_obj,
+                                      ['-I', str(pkg), '-I', str(video_dir)], common_flags)
         r = subprocess.run(h_cmd, cwd=cpp_rec['directory'], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        (out / f'{helper_stem}.log').write_text(r.stdout, encoding='utf-8')
+        (out / f'{h_stem}.log').write_text(r.stdout, encoding='utf-8')
         if r.returncode:
-            raise SystemExit(f'{helper_stem}.cpp failed:\n' + r.stdout[-6000:])
-        target.check_object(h_obj.read_bytes(), f'{helper_stem}.cpp')
+            raise SystemExit(f'{helper_rel} failed:\n' + r.stdout[-6000:])
+        target.check_object(h_obj.read_bytes(), helper_rel)
         late_objs.append(h_obj)
 
-    # 3. NabuBacklight.cpp & NabuBattery.cpp
-    for stem in ('NabuBacklight', 'NabuBattery'):
-        src = pkg / f'{stem}.cpp'
+    # 3. NabuBacklight.cpp, NabuBattery.cpp & video/VtParavirt.cpp (deferred __mod_init_func)
+    for rel_src in ('NabuBacklight.cpp', 'NabuBattery.cpp', 'video/VtParavirt.cpp'):
+        src = pkg / rel_src
         require(src.is_file(), f'Missing {src}')
+        stem = Path(rel_src).stem
         obj = out / f'{stem}.o'
-        cmd = build.compile_command(cpp_rec, src, obj, ['-I', str(pkg)], common_flags)
+        cmd = build.compile_command(cpp_rec, src, obj,
+                                    ['-I', str(pkg), '-I', str(video_dir)], common_flags)
         r = subprocess.run(cmd, cwd=cpp_rec['directory'], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         (out / f'{stem}.log').write_text(r.stdout, encoding='utf-8')
         if r.returncode:
-            raise SystemExit(f'{stem}.cpp failed:\n' + r.stdout[-6000:])
-        target.check_object(obj.read_bytes(), f'{stem}.cpp')
+            raise SystemExit(f'{rel_src} failed:\n' + r.stdout[-6000:])
+        target.check_object(obj.read_bytes(), rel_src)
         late = defer_mod_init(cmd, cpp_rec['directory'], f'{stem}.cpp', obj, out / f'{stem}.late.o', objcopy)
         target.check_object(late.read_bytes(), f'{stem}.late.o')
         late_objs.append(late)

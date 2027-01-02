@@ -153,15 +153,30 @@ struct VenusSmmuState {
     uint32_t globalPages;
     uint32_t cbOff;
     SmmuPtPage l1;
-    static constexpr uint32_t kMaxSubTables = 32u;
+    static constexpr uint32_t kMaxSubTables = 512u;
     SmmuPtPage sub[kMaxSubTables];
     uint32_t subCount;
 };
+
+struct IovaSpan {
+    uint32_t start;
+    uint32_t size;
+};
+
+constexpr uint32_t kVenusIovaBase = 0x25900000u;
+constexpr uint32_t kVenusIovaEnd  = 0xd0000000u;
+constexpr uint32_t kMaxIovaFree   = 128u;
 
 static uint32_t gProbeStarted = 0;
 static VenusSmmuState gVenusSmmu = {};
 static IOBufferMemoryDescriptor *gVenusHfiDmaDesc = nullptr;
 static nabu_venus_hfi_t gVenusHfi = {};
+static MmioWin gVenusMmio = {};
+static volatile uint32_t gVenusReady = 0;
+static IOLock *gIovaLock = nullptr;
+static IovaSpan gIovaFree[kMaxIovaFree] = {};
+static uint32_t gIovaFreeCount = 0;
+static bool gIovaInited = false;
 static char gLastSfr[128] = "<none>";
 static uint32_t gLastSmmuFsr = 0;
 static uint64_t gLastSmmuFar = 0;
@@ -1588,12 +1603,179 @@ static void videoProbeThread(void *arg, wait_result_t) {
 
     // 8. HFI 4XX boot + SYS_INIT + SYS_IMAGE_VERSION handshake.
     const bool hfiOk = runVenusHfiBringup(venusW);
-    unmapMmio(venusW);
-    IOLog("NabuVideo: Phase 2 bring-up complete (rpmh=1 videocc=1 smmu=1 pas=1 hfi=%u)\n",
-          hfiOk ? 1u : 0u);
+    if (hfiOk) {
+        gVenusMmio = venusW;
+        __atomic_store_n(&gVenusReady, 1u, __ATOMIC_RELEASE);
+        const bool mediaOk = nabu_venus_media_init();
+        int vtRc = -1;
+        if (mediaOk) {
+            vtRc = vt_paravirt_attach();
+        }
+        setVideoStatus("stage=hfi_ok hw=0x%08x cb=%u media=%u vt=%u fw=%s",
+                       gLastHwVer, gVenusSmmu.bank, mediaOk ? 1u : 0u,
+                       (vtRc == 0) ? 1u : 0u, gLastFwVer);
+        IOLog("NabuVideo: Phase 3 VideoToolbox bridge complete (hfi=1 media=%u vt_rc=%d)\n",
+              mediaOk ? 1u : 0u, vtRc);
+    } else {
+        unmapMmio(venusW);
+        IOLog("NabuVideo: Phase 2 bring-up failed at HFI (rpmh=1 videocc=1 smmu=1 pas=1 hfi=0)\n");
+    }
+}
+
+static bool iovaEnsureInitLocked() {
+    if (!gIovaInited) {
+        gIovaFree[0] = {kVenusIovaBase, kVenusIovaEnd - kVenusIovaBase};
+        gIovaFreeCount = 1u;
+        gIovaInited = true;
+    }
+    return true;
 }
 
 }  // namespace
+
+extern "C" bool nabu_venus_is_ready(void) {
+    return __atomic_load_n(&gVenusReady, __ATOMIC_ACQUIRE) != 0u;
+}
+
+extern "C" nabu_venus_hfi_t *nabu_venus_get_hfi(void) {
+    return nabu_venus_is_ready() ? &gVenusHfi : nullptr;
+}
+
+extern "C" void nabu_venus_ring_doorbell(void) {
+    if (!nabu_venus_is_ready() || !gVenusMmio.va) return;
+    wr32(gVenusMmio, kVenusCpuIcSoftInt, kVenusCpuIcSoftIntH2aBit);
+}
+
+extern "C" uint32_t nabu_venus_ack_irq(void) {
+    if (!nabu_venus_is_ready() || !gVenusMmio.va) return 0u;
+    const uint32_t st = rd32(gVenusMmio, kVenusWrapperIntrStatus);
+    if (st != 0u) {
+        wr32(gVenusMmio, kVenusCpuCsA2hSoftIntClr, 1u);
+        wr32(gVenusMmio, kVenusWrapperIntrClear, st);
+    }
+    return st;
+}
+
+extern "C" void nabu_venus_drain_dbg(void) {
+    if (!nabu_venus_is_ready() || !gVenusMmio.va) return;
+    drainVenusDebugQueue(gVenusMmio);
+}
+
+extern "C" bool nabu_venus_smmu_map_pages(uint64_t iova, const uint64_t *phys_pages,
+                                          uint32_t page_count, bool rw) {
+    if (!gVenusSmmu.ready || !phys_pages || !page_count || (iova & 0xfffULL)) {
+        return false;
+    }
+    const uint64_t size = static_cast<uint64_t>(page_count) << 12;
+    if (iova >= (1ULL << 36) || size > (1ULL << 36) - iova) {
+        return false;
+    }
+
+    const uint64_t leafFlags =
+        0x3ULL |
+        (1ULL << 2) |
+        ((rw ? 1ULL : 3ULL) << 6) |
+        (3ULL << 8) |
+        (1ULL << 10) |
+        (1ULL << 53) |
+        (1ULL << 54);
+
+    nabu_apps_smmu_lock();
+    bool ok = true;
+    for (uint32_t i = 0; i < page_count; ++i) {
+        const uint64_t va = iova + (static_cast<uint64_t>(i) << 12);
+        const uint64_t pa = phys_pages[i];
+        if (!pa || (pa & 0xfffULL)) {
+            ok = false;
+            break;
+        }
+        const uint32_t l1Idx = static_cast<uint32_t>((va >> 30) & 0x3fu);
+        const uint32_t l2Idx = static_cast<uint32_t>((va >> 21) & 0x1ffu);
+        const uint32_t l3Idx = static_cast<uint32_t>((va >> 12) & 0x1ffu);
+
+        uint64_t *l2 = getOrAllocNextTable(gVenusSmmu.l1.va, l1Idx);
+        if (!l2) { ok = false; break; }
+        uint64_t *l3 = getOrAllocNextTable(l2, l2Idx);
+        if (!l3) { ok = false; break; }
+        l3[l3Idx] = (pa & 0x0000fffffffff000ULL) | leafFlags;
+        cleanInvToPoc(&l3[l3Idx], sizeof(uint64_t));
+    }
+
+    MmioWin smmu = {};
+    if (ok && mapMmio(smmu, kAppsSmmuBase, kAppsSmmuSize)) {
+        smmuInvalidateTlbLocked(smmu, iova, size);
+        unmapMmio(smmu);
+    } else if (ok) {
+        ok = false;
+    }
+    nabu_apps_smmu_unlock();
+    return ok;
+}
+
+extern "C" bool nabu_venus_smmu_unmap(uint64_t iova, uint64_t size) {
+    return nabuVenusSmmuUnmap(iova, size);
+}
+
+extern "C" uint32_t nabu_venus_iova_alloc(uint32_t size) {
+    if (!size) return 0u;
+    const uint32_t aligned = (size + 0xfffu) & ~0xfffu;
+    if (!aligned) return 0u;
+    if (!gIovaLock) {
+        IOLock *l = IOLockAlloc();
+        if (!l) return 0u;
+        if (!OSCompareAndSwapPtr(nullptr, l, &gIovaLock)) IOLockFree(l);
+    }
+    IOLockLock(gIovaLock);
+    iovaEnsureInitLocked();
+    uint32_t addr = 0u;
+    for (uint32_t i = 0; i < gIovaFreeCount; ++i) {
+        if (gIovaFree[i].size >= aligned) {
+            addr = gIovaFree[i].start;
+            gIovaFree[i].start += aligned;
+            gIovaFree[i].size  -= aligned;
+            if (gIovaFree[i].size == 0u) {
+                for (uint32_t j = i + 1u; j < gIovaFreeCount; ++j) {
+                    gIovaFree[j - 1u] = gIovaFree[j];
+                }
+                gIovaFreeCount--;
+            }
+            break;
+        }
+    }
+    IOLockUnlock(gIovaLock);
+    return addr;
+}
+
+extern "C" void nabu_venus_iova_free(uint32_t iova, uint32_t size) {
+    if (!iova || !size || !gIovaLock) return;
+    const uint32_t aligned = (size + 0xfffu) & ~0xfffu;
+    if (iova < kVenusIovaBase || iova >= kVenusIovaEnd || aligned > kVenusIovaEnd - iova) return;
+
+    IOLockLock(gIovaLock);
+    iovaEnsureInitLocked();
+    uint32_t pos = 0u;
+    while (pos < gIovaFreeCount && gIovaFree[pos].start < iova) pos++;
+    if (gIovaFreeCount < kMaxIovaFree) {
+        for (uint32_t j = gIovaFreeCount; j > pos; --j) {
+            gIovaFree[j] = gIovaFree[j - 1u];
+        }
+        gIovaFree[pos] = {iova, aligned};
+        gIovaFreeCount++;
+        /* Coalesce adjacent spans */
+        for (uint32_t i = 0; i + 1u < gIovaFreeCount; ) {
+            if (gIovaFree[i].start + gIovaFree[i].size == gIovaFree[i + 1u].start) {
+                gIovaFree[i].size += gIovaFree[i + 1u].size;
+                for (uint32_t j = i + 2u; j < gIovaFreeCount; ++j) {
+                    gIovaFree[j - 1u] = gIovaFree[j];
+                }
+                gIovaFreeCount--;
+            } else {
+                ++i;
+            }
+        }
+    }
+    IOLockUnlock(gIovaLock);
+}
 
 extern "C" void nabu_video_probe_init(void) {
     unsigned mode = 0;

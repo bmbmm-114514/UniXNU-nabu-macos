@@ -4,7 +4,7 @@
 
 **Xiaomi Pad 5（`nabu`，Qualcomm SM8150 / Snapdragon 860，ARMv8.2-A）** 原生 **macOS 27.3（`26C5035r`，XNU `12377.121.6`，`arm64e`，4KB 页）** 移植仓库，基于 [**UniXNU**](https://github.com/UniXNU/UniXNU) 构建。
 
-> **状态概览（已真机验证至 `v71h`）**：系统已在 Xiaomi Pad 5（`fd85b529`）上实现原生 macOS 27.3 桌面启动与多项核心外设驱动实测：**11.34 GiB 可用内存**、**SM8150 DPU 5.0 三缓冲 120.00 Hz 硬件 VBlank + 独立硬件光标层**、**Adreno 640 硬件 IRQ 与 A2D 270° 旋转直出扫描**、**`NativeAdrenoMetal` + Turnip OOM 回收（Safari 零黑块）**、**SM8150-AC Venus 硬件视频解码器 Phase 1+2（`PAS_ID=9` + HFI 4XX `SYS_INIT` 通过）**、**WCN3990 原生 Wi-Fi（VHT80 866 Mbps）**、**PM8150B USB-PD/PPS + LN8000 33W 快充**、**EL1 Patch-on-First-Trap 软件 PAC 加速（2.4× CPU 提速）**、**`FEAT_SHA3`/`FEAT_SHA512` 完整模拟与用户态 16 KB 对齐（Electron/Chromium/V8 应用可用）**、以及 **原生 10 指直触式多点触控屏**。
+> **状态概览（已真机验证至 `v72`）**：系统已在 Xiaomi Pad 5（`fd85b529`）上实现原生 macOS 27.3 桌面启动与多项核心外设驱动实测：**11.34 GiB 可用内存**、**SM8150 DPU 5.0 三缓冲 120.00 Hz 硬件 VBlank + 独立硬件光标层**、**Adreno 640 硬件 IRQ 与 A2D 270° 旋转直出扫描**、**`NativeAdrenoMetal` + Turnip OOM 回收（Safari 零黑块）**、**SM8150-AC Venus 硬件视频解码（H.264/HEVC → macOS 27.3 原生 `VideoToolbox`）**、**WCN3990 原生 Wi-Fi（VHT80 866 Mbps）**、**PM8150B USB-PD/PPS + LN8000 33W 快充**、**EL1 Patch-on-First-Trap 软件 PAC 加速（2.4× CPU 提速）**、**`FEAT_SHA3`/`FEAT_SHA512` 完整模拟与用户态 16 KB 对齐（Electron/Chromium/V8 应用可用）**、以及 **原生 10 指直触式多点触控屏**。
 
 ---
 
@@ -28,7 +28,7 @@ Apple 原厂 macOS 27.3（`26C5035r`）内核与预链接 kext 均为 **`arm64e`
 | 内存管理 | 已验证 | `v60` / `v60b` / `v61c` | 高低位 outside-memory 双区回收 **+1.49 GiB**，总可用 **`11.34 GiB`（`12,175,015,936` B / 12 GB）**，Adreno 640 `pmap_valid_page()` 支持 |
 | 显示（DPU 5.0） | 已验证 | `v54i` / `v56d` / `v59b` / `v61c` | 3 缓冲翻页，**120.00 Hz 硬件 VBlank IRQ**，Source-Split **独立硬件光标层（`DMA2`，120 Hz，0 underrun）**，macOS 27.3 `Slot 470/471` ABI 修复 |
 | GPU（Adreno 640） | 已验证 | `v53b` / `v54i` / `v56d` / `v61c` | **硬件 IRQ（SPI 300）**，**32 个 GPU client slots**，**A2D 270° 硬件旋转直出扫描（`4.48 ms`）**，`pmap_valid_page` 检查与 uncached blit 回退 |
-| 视频解码（Venus） | Phase 1+2 已验证 | `v71h` | `nabu-video=3`，`WRAPPER_HW_VERSION=0x5010002f`，`apps_smmu` V2 `SID 0x2300/0x60`（`cb=54`），`PAS_ID=9` 小米签名 `venus.mbn`，HFI 4XX `SYS_INIT` 通过 |
+| 视频解码（Venus） | 已验证 | `v72` | `kern.vt_paravirt=2`，H.264/HEVC 经 Venus 4.x/5.x 端到端直连 macOS 27.3 原生 `VideoToolbox`（`400x272` `min_bufs=7`，单帧解码 `~93 ms`） |
 | Wi-Fi（WCN3990） | 已验证 | `v52d` / `v53b` | SM8150 原生 macOS 27.3 Wi-Fi，WPA2/DHCP/SSH/HTTP/HTTPS 实测，**VHT80 866 Mbps**，延迟 **`~4 ms` RTT**，下行 **`12.5 MB/s`** |
 | 充电与电源 | 已验证 | `v55c` / `v56d` | PM8150B **USB-PD 3.0 PPS** + **LN8000 2:1 电荷泵（33W 快充，`~30W` 输入、`+3.5A` 净充电流）**，电量 1% 抖动滤波，`NabuButtons` 消抖 |
 | 触控输入 | 已验证 | `v62` / `v63` | 原生 macOS 27.3（`Mac17,11`）**10 指 `0x0D/0x04` 直触式多点触控屏**（`displayUUID == IOMFBUUID` 配对 + 270° 横屏缩放），保留 `nabu-touch-mode=0` 鼠标+手势回退 |
@@ -37,6 +37,10 @@ Apple 原厂 macOS 27.3（`26C5035r`）内核与预链接 kext 均为 **`arm64e`
 ---
 
 ## 真机验证里程碑（Changelog & Verified Builds）
+
+### `v72` — SM8150-AC Venus Phase 3（H.264/HEVC 硬件解码 → macOS 27.3 `VideoToolbox`）
+- 新增 [`package/NabuVenusSession.{h,c}`](package/NabuVenusSession.h)、[`package/NabuVenusMedia.cpp`](package/NabuVenusMedia.cpp) 与 [`package/video/{IrisMedia.h,VtWire.h,VtHost.cpp,VtParavirt.cpp}`](package/video/VtParavirt.cpp)，扩展 [`package/NabuVideoProbe.{h,cpp}`](package/NabuVideoProbe.h) 并接入 [`scripts/build-nabu-macos27-peripherals.py`](scripts/build-nabu-macos27-peripherals.py) 及宿主单测 [`tools/test_nabu_venus_session.c`](tools/test_nabu_venus_session.c)。
+- 真机端到端验证通过：通过 `kern.vt_paravirt=2` 注册 `AppleVideoToolboxParavirtualizationDriver` + `UserClient`，将 H.264/HEVC 解码会话桥接至 SM8150-AC Venus 4.x/5.x 硬件引擎；实测 `NabuVenus: session 2 SEQ_CHANGED 400x272 (aligned 512x288) min_bufs=7`，像素级正确解码单帧耗时 `~93 ms`。
 
 ### `v71h` — SM8150-AC Venus 硬件视频解码器 Phase 1 + Phase 2 验证通过
 - 新增 [`package/NabuHwLocks.{h,cpp}`](package/NabuHwLocks.h)、[`package/Sm8150VideoCc.{h,c}`](package/Sm8150VideoCc.h)、[`package/NabuVenusHfi.{h,c}`](package/NabuVenusHfi.h) 与 [`package/NabuVideoProbe.{h,cpp}`](package/NabuVideoProbe.h)，并在 `NabuModemPas.cpp`/`NabuWifiWlfw.cpp` 中统一接入 SCM、RPMh TCS 1 与 `apps_smmu` 共享硬件锁。
