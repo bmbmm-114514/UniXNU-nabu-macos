@@ -2175,7 +2175,7 @@ index c61d7c2..bd5807d 100644
  	}
  
  #ifdef CONFIG_XNUPOST
-@@ -1262,20 +1262,595 @@
+@@ -1262,20 +1262,718 @@
  	}
  }
  
@@ -2205,6 +2205,12 @@ index c61d7c2..bd5807d 100644
 +{
 +	uint64_t tmp[2] = { lo, hi };
 +	memcpy(&ns64->v.q[r & 31U], tmp, sizeof(tmp));
++}
++
++static inline uint64_t
++arm82_ror64(uint64_t x, unsigned int n)
++{
++	return (x >> n) | (x << (64U - n));
 +}
 +
 +void
@@ -2390,6 +2396,123 @@ index c61d7c2..bd5807d 100644
 +					os_atomic_inc(&arm82_sw_eor3_count, relaxed);
 +					handled = true;
 +				}
++			}
++		}
++		/* 10b. FEAT_SHA3 XAR.2D */
++		else if ((insn & 0xFFE00000U) == 0xCE800000U) {
++			if (ns64 != NULL) {
++				unsigned int rd = insn & 0x1FU;
++				unsigned int rn = (insn >> 5) & 0x1FU;
++				unsigned int imm6 = (insn >> 10) & 0x3FU;
++				unsigned int rm = (insn >> 16) & 0x1FU;
++				uint64_t n0, n1, m0, m1, x0, x1, d0, d1;
++				arm82_ns64_read_q(ns64, rn, &n0, &n1);
++				arm82_ns64_read_q(ns64, rm, &m0, &m1);
++				x0 = n0 ^ m0;
++				x1 = n1 ^ m1;
++				if (imm6 == 0U) {
++					d0 = x0;
++					d1 = x1;
++				} else {
++					d0 = (x0 >> imm6) | (x0 << (64U - imm6));
++					d1 = (x1 >> imm6) | (x1 << (64U - imm6));
++				}
++				arm82_ns64_write_q(ns64, rd, d0, d1);
++				os_atomic_inc(&arm82_sw_eor3_count, relaxed);
++				handled = true;
++			}
++		}
++		/* 10c. FEAT_SHA3 RAX1.2D */
++		else if ((insn & 0xFFE0FC00U) == 0xCE608C00U) {
++			if (ns64 != NULL) {
++				unsigned int rd = insn & 0x1FU;
++				unsigned int rn = (insn >> 5) & 0x1FU;
++				unsigned int rm = (insn >> 16) & 0x1FU;
++				uint64_t n0, n1, m0, m1, d0, d1;
++				arm82_ns64_read_q(ns64, rn, &n0, &n1);
++				arm82_ns64_read_q(ns64, rm, &m0, &m1);
++				d0 = n0 ^ ((m0 << 1) | (m0 >> 63));
++				d1 = n1 ^ ((m1 << 1) | (m1 >> 63));
++				arm82_ns64_write_q(ns64, rd, d0, d1);
++				os_atomic_inc(&arm82_sw_eor3_count, relaxed);
++				handled = true;
++			}
++		}
++		/* 10d. FEAT_SHA512 SHA512SU0.2D */
++		else if ((insn & 0xFFFFFC00U) == 0xCEC08000U) {
++			if (ns64 != NULL) {
++				unsigned int rd = insn & 0x1FU;
++				unsigned int rn = (insn >> 5) & 0x1FU;
++				uint64_t d0, d1, n0, n1;
++				arm82_ns64_read_q(ns64, rd, &d0, &d1);
++				arm82_ns64_read_q(ns64, rn, &n0, &n1);
++				(void)n1;
++				uint64_t sig0_0 = arm82_ror64(d1, 1U) ^ arm82_ror64(d1, 8U) ^ (d1 >> 7);
++				uint64_t sig0_1 = arm82_ror64(n0, 1U) ^ arm82_ror64(n0, 8U) ^ (n0 >> 7);
++				arm82_ns64_write_q(ns64, rd, d0 + sig0_0, d1 + sig0_1);
++				os_atomic_inc(&arm82_sw_eor3_count, relaxed);
++				handled = true;
++			}
++		}
++		/* 10e. FEAT_SHA512 SHA512SU1.2D */
++		else if ((insn & 0xFFE0FC00U) == 0xCE608800U) {
++			if (ns64 != NULL) {
++				unsigned int rd = insn & 0x1FU;
++				unsigned int rn = (insn >> 5) & 0x1FU;
++				unsigned int rm = (insn >> 16) & 0x1FU;
++				uint64_t d0, d1, n0, n1, m0, m1;
++				arm82_ns64_read_q(ns64, rd, &d0, &d1);
++				arm82_ns64_read_q(ns64, rn, &n0, &n1);
++				arm82_ns64_read_q(ns64, rm, &m0, &m1);
++				uint64_t sig1_0 = arm82_ror64(n0, 19U) ^ arm82_ror64(n0, 61U) ^ (n0 >> 6);
++				uint64_t sig1_1 = arm82_ror64(n1, 19U) ^ arm82_ror64(n1, 61U) ^ (n1 >> 6);
++				arm82_ns64_write_q(ns64, rd, d0 + sig1_0 + m0, d1 + sig1_1 + m1);
++				os_atomic_inc(&arm82_sw_eor3_count, relaxed);
++				handled = true;
++			}
++		}
++		/* 10f. FEAT_SHA512 SHA512H */
++		else if ((insn & 0xFFE0FC00U) == 0xCE608000U) {
++			if (ns64 != NULL) {
++				unsigned int rd = insn & 0x1FU;
++				unsigned int rn = (insn >> 5) & 0x1FU;
++				unsigned int rm = (insn >> 16) & 0x1FU;
++				uint64_t d0, d1, n0, n1, m0, m1;
++				arm82_ns64_read_q(ns64, rd, &d0, &d1);
++				arm82_ns64_read_q(ns64, rn, &n0, &n1);
++				arm82_ns64_read_q(ns64, rm, &m0, &m1);
++				uint64_t ms1 = arm82_ror64(m1, 14U) ^ arm82_ror64(m1, 18U) ^ arm82_ror64(m1, 41U);
++				uint64_t ch1 = (m1 & n0) ^ (~m1 & n1);
++				uint64_t out1 = ch1 + ms1 + d1;
++				uint64_t t = out1 + m0;
++				uint64_t ms0 = arm82_ror64(t, 14U) ^ arm82_ror64(t, 18U) ^ arm82_ror64(t, 41U);
++				uint64_t ch0 = (t & m1) ^ (~t & n0);
++				uint64_t out0 = ch0 + ms0 + d0;
++				arm82_ns64_write_q(ns64, rd, out0, out1);
++				os_atomic_inc(&arm82_sw_eor3_count, relaxed);
++				handled = true;
++			}
++		}
++		/* 10g. FEAT_SHA512 SHA512H2 */
++		else if ((insn & 0xFFE0FC00U) == 0xCE608400U) {
++			if (ns64 != NULL) {
++				unsigned int rd = insn & 0x1FU;
++				unsigned int rn = (insn >> 5) & 0x1FU;
++				unsigned int rm = (insn >> 16) & 0x1FU;
++				uint64_t d0, d1, n0, n1, m0, m1;
++				arm82_ns64_read_q(ns64, rd, &d0, &d1);
++				arm82_ns64_read_q(ns64, rn, &n0, &n1);
++				arm82_ns64_read_q(ns64, rm, &m0, &m1);
++				(void)n1;
++				uint64_t ms0_hi = arm82_ror64(m0, 28U) ^ arm82_ror64(m0, 34U) ^ arm82_ror64(m0, 39U);
++				uint64_t maj_hi = (n0 & m1) ^ (n0 & m0) ^ (m1 & m0);
++				uint64_t out1 = maj_hi + ms0_hi + d1;
++				uint64_t ms0_lo = arm82_ror64(out1, 28U) ^ arm82_ror64(out1, 34U) ^ arm82_ror64(out1, 39U);
++				uint64_t maj_lo = (out1 & m0) ^ (out1 & m1) ^ (m0 & m1);
++				uint64_t out0 = maj_lo + ms0_lo + d0;
++				arm82_ns64_write_q(ns64, rd, out0, out1);
++				os_atomic_inc(&arm82_sw_eor3_count, relaxed);
++				handled = true;
 +			}
 +		}
 +		/* 11. FEAT_LRCPC2 LDAPUR* / STLUR* (ARMv8.4-RCPC unscaled load-acquire / store-release) */

@@ -4,7 +4,7 @@
 
 **Xiaomi Pad 5（`nabu`，Qualcomm SM8150 / Snapdragon 860，ARMv8.2-A）** 原生 **macOS 27.3（`26C5035r`，XNU `12377.121.6`，`arm64e`，4KB 页）** 移植仓库，基于 [**UniXNU**](https://github.com/UniXNU/UniXNU) 构建。
 
-> **状态概览（已真机验证至 `v63` / `0afa077`）**：系统已在 Xiaomi Pad 5（`fd85b529`）上实现原生 macOS 27.3 桌面启动与多项核心外设驱动实测：**11.34 GiB 可用内存**、**SM8150 DPU 5.0 三缓冲 120.00 Hz 硬件 VBlank + 独立硬件光标层**、**Adreno 640 硬件 IRQ 与 A2D 270° 旋转直出扫描**、**WCN3990 原生 Wi-Fi（VHT80 866 Mbps）**、**PM8150B USB-PD/PPS + LN8000 33W 快充**、**EL1 Patch-on-First-Trap 软件 PAC 加速（2.4× CPU 提速）**、以及 **原生 10 指直触式多点触控屏**。
+> **状态概览（已真机验证至 `v69b`）**：系统已在 Xiaomi Pad 5（`fd85b529`）上实现原生 macOS 27.3 桌面启动与多项核心外设驱动实测：**11.34 GiB 可用内存**、**SM8150 DPU 5.0 三缓冲 120.00 Hz 硬件 VBlank + 独立硬件光标层**、**Adreno 640 硬件 IRQ 与 A2D 270° 旋转直出扫描**、**`NativeAdrenoMetal` + Turnip OOM 回收（Safari 零黑块）**、**WCN3990 原生 Wi-Fi（VHT80 866 Mbps）**、**PM8150B USB-PD/PPS + LN8000 33W 快充**、**EL1 Patch-on-First-Trap 软件 PAC 加速（2.4× CPU 提速）**、**`FEAT_SHA3`/`FEAT_SHA512` 完整模拟与用户态 16 KB 对齐（Electron/Chromium/V8 应用可用）**、以及 **原生 10 指直触式多点触控屏**。
 
 ---
 
@@ -36,6 +36,14 @@ Apple 原厂 macOS 27.3（`26C5035r`）内核与预链接 kext 均为 **`arm64e`
 ---
 
 ## 真机验证里程碑（Changelog & Verified Builds）
+
+### `v69b` — `FEAT_SHA3`/`FEAT_SHA512` 完整模拟与用户态 16 KB 对齐
+- 在 [`patches/xnu-macos27/nabu-arm82-sw-pac.patch`](patches/xnu-macos27/nabu-arm82-sw-pac.patch) 中补齐完整 `FEAT_SHA3`（`EOR3`/`BCAX`/`XAR`/`RAX1`）与 `FEAT_SHA512`（`SHA512H`/`H2`/`SU0`/`SU1`）模拟。
+- 新增 [`patches/xnu-macos27/nabu-user-16k-align.patch`](patches/xnu-macos27/nabu-user-16k-align.patch) 并接入 [`patches/xnu-macos27/series`](patches/xnu-macos27/series)：在 4 KB 页 `nabu` 上为 `>= 16 KB` 用户态动态映射（`VM_FLAGS_ANYWHERE`）与 Mach-O ASLR slide 自动提升 16 KB 对齐（同步修正 `vm_map_store_find_space_random` 对齐掩码），解锁 Electron/Chromium/V8 应用（真机验证 `DeepSeek Harness`）。
+
+### `v68b` — Adreno 640 OOM 回收 `NativeAdrenoMetal` + Turnip
+- 集成 Adreno 640 OOM 回收机制到 `NativeAdrenoMetal` + Turnip（含 `BelowFloor` 绕过与 4K 重签）。
+- 真机验证 Safari 访问 Bing / Baidu 零黑块。
 
 ### `v63`（`0afa077`）— 原生多点触控屏与「关于本机」
 - 实现原生 macOS 27.3（`Mac17,11`）10 指 `0x0D/0x04` Direct Multi-Touch Digitizer，通过 `displayUUID == IOMFBUUID` 与内建屏幕精确配对，支持 270° 横屏坐标映射。

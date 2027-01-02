@@ -10,3 +10,4 @@ nabu-quiet-unnest.patch
 nabu-builtin-bootargs.patch
 nabu-sw-pac-decoupled-text.patch
 nabu-outside-memory-hi-lo.patch
+nabu-user-16k-align.patch
