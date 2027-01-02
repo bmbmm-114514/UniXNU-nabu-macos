@@ -1,0 +1,335 @@
+name: Build NativeAdrenoMetal V2 (NativeMetal A640, macOS 27 arm64e 4K)
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: GitHub-hosted macOS runner label (macos-26-intel starts immediately; cross-compiles arm64e)
+        type: choice
+        options:
+          - macos-26-intel
+          - macos-26
+          - macos-15
+        default: macos-26-intel
+      xcode:
+        description: Optional Xcode version under /Applications/Xcode_<version>.app (empty uses runner default)
+        required: false
+        default: ""
+      unixnu_repo:
+        description: UniXNU repository (owner/name)
+        required: true
+        default: bmbmm-114514/UniXNU
+      unixnu_ref:
+        description: Pinned UniXNU commit or branch
+        required: true
+        default: 57e9a774ebf29fe4c57be36959ac9d8af4306e96
+      native_metal_repo:
+        description: NativeMetal repository (owner/name)
+        required: true
+        default: UniXNU/NativeMetal
+      native_metal_ref:
+        description: Pinned NativeMetal commit
+        required: true
+        default: c3841c0d093d37990bd014fe103a31dd0c6b26aa
+      pagesize:
+        description: codesign page size (4096 for nabu 4K macOS 27)
+        type: choice
+        options:
+          - "4096"
+          - "16384"
+        default: "4096"
+      retention_days:
+        description: Artifact retention days
+        required: false
+        default: "14"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-native-metal-a640-${{ github.ref }}-${{ inputs.runner }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  RUSTUP_NO_UPDATE_CHECK: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build NativeAdrenoMetal.bundle (NativeMetal A640, macos27, 4K)
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 90
+    env:
+      UNIXNU_DIR: ${{ github.workspace }}/unixnu
+      DEVICE_DIR: ${{ github.workspace }}/device
+      NATIVEMETAL_DIR: ${{ github.workspace }}/native-metal
+      RUST_TOOLCHAIN: "1.98.0"
+      MESA_COMMIT: "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
+      PAGESIZE: ${{ inputs.pagesize }}
+    steps:
+      - name: Check out device repository (UniXNU-nabu-macos)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Check out UniXNU (pinned commit)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.unixnu_repo }}
+          ref: ${{ inputs.unixnu_ref }}
+          path: unixnu
+          persist-credentials: false
+
+      - name: Check out NativeMetal (pinned commit)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.native_metal_repo }}
+          ref: ${{ inputs.native_metal_ref }}
+          path: native-metal
+          persist-credentials: false
+
+      - name: Apply nabu Adreno 640 Phase 1 patch to NativeMetal
+        working-directory: ${{ env.NATIVEMETAL_DIR }}
+        run: |
+          set -euo pipefail
+          patch="$DEVICE_DIR/patches/native-metal-a640-phase1.patch"
+          test -f "$patch" || { echo "::error::Missing $patch"; exit 1; }
+          git apply --check "$patch"
+          git apply "$patch"
+          git rev-parse HEAD
+          git diff --stat
+
+      - name: Initialize required UniXNU ABI submodules only
+        working-directory: ${{ env.UNIXNU_DIR }}
+        run: |
+          git submodule update --init --depth 1 \
+            drivers/Adreno740 \
+            drivers/GopFramebuffer
+          git -C drivers/Adreno740 rev-parse HEAD
+          git -C drivers/GopFramebuffer rev-parse HEAD
+
+      - name: Select Xcode and report runner environment
+        run: |
+          if [ -n "${{ inputs.xcode }}" ]; then
+            dev="/Applications/Xcode_${{ inputs.xcode }}.app/Contents/Developer"
+            if [ ! -d "$dev" ]; then
+              echo "::error::Xcode not found at $dev; available: $(printf '%s ' /Applications/Xcode_*.app)"
+              exit 1
+            fi
+            echo "DEVELOPER_DIR=$dev" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR="$dev"
+          fi
+          sw_vers
+          uname -m
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-path
+          xcrun --sdk macosx --show-sdk-version
+          xcrun clang --version | head -n 1
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Install build dependencies (Fast path on Intel / Bottles on ARM64)
+        run: |
+          set -euo pipefail
+          TOOLS_BIN="$RUNNER_TEMP/tools-bin"
+          mkdir -p "$TOOLS_BIN" "$UNIXNU_DIR/.cache"
+          echo "$TOOLS_BIN" >> "$GITHUB_PATH"
+          export PATH="$TOOLS_BIN:$PATH"
+
+          # Create the exact venv expected by build-native-metal-plugin.py & build-turnip-darwin.py
+          python3 -m venv "$UNIXNU_DIR/.cache/mesa-venv"
+          "$UNIXNU_DIR/.cache/mesa-venv/bin/pip" install --quiet --upgrade pip
+          "$UNIXNU_DIR/.cache/mesa-venv/bin/pip" install --quiet -r "$UNIXNU_DIR/scripts/requirements-adreno-compiler.txt" ninja
+          ln -sf "$UNIXNU_DIR/.cache/mesa-venv/bin/ninja" "$TOOLS_BIN/ninja"
+
+          if [ "$(uname -m)" = "arm64" ]; then
+            brew install ninja bison llvm rustup
+            echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+            echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+            echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+            export PATH="$(brew --prefix bison)/bin:$(brew --prefix llvm)/bin:$(brew --prefix rustup)/bin:$PATH"
+          else
+            # macos-26-intel has no x86_64 Tahoe Homebrew bottles (brew would compile llvm/rust from source).
+            # Use fast prebuilt rustup + tiny GNU bison 3.8.2 build (~20s).
+            if ! command -v rustup >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+            fi
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+            # GNU bison >= 3.7 (macOS ships 2.3; required by Mesa IR3 parser)
+            if ! bison --version 2>/dev/null | head -n 1 | grep -qE 'bison.* (3\.[7-9]|3\.[1-9][0-9]|[4-9]\.)'; then
+              curl -fSL -o "$RUNNER_TEMP/bison-3.8.2.tar.xz" "https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz"
+              tar -xf "$RUNNER_TEMP/bison-3.8.2.tar.xz" -C "$RUNNER_TEMP"
+              (cd "$RUNNER_TEMP/bison-3.8.2" && ./configure --prefix="$RUNNER_TEMP/bison-prefix" --disable-nls --quiet && make -j"$(sysctl -n hw.ncpu)" >/dev/null && make install >/dev/null)
+              echo "$RUNNER_TEMP/bison-prefix/bin" >> "$GITHUB_PATH"
+              export PATH="$RUNNER_TEMP/bison-prefix/bin:$PATH"
+            fi
+          fi
+
+          # Install exact Rust toolchain required by build-native-metal-plugin.py (arm64e builds std from rust-src)
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rust-src,llvm-tools
+          rustup run "$RUST_TOOLCHAIN" rustc --version
+
+          # Expose llvm-objcopy from rustup's llvm-tools if not already on PATH
+          if ! command -v llvm-objcopy >/dev/null 2>&1; then
+            RUST_SYSROOT="$(rustup run "$RUST_TOOLCHAIN" rustc --print sysroot)"
+            RUST_HOST="$(rustup run "$RUST_TOOLCHAIN" rustc -vV | awk '/^host:/{print $2}')"
+            RUST_LLVM_BIN="$RUST_SYSROOT/lib/rustlib/$RUST_HOST/bin"
+            ln -sf "$RUST_LLVM_BIN/llvm-objcopy" "$TOOLS_BIN/llvm-objcopy"
+          fi
+
+          for tool in ninja bison llvm-objcopy codesign; do
+            command -v "$tool" >/dev/null || { echo "::error::Missing tool: $tool"; exit 1; }
+          done
+          bison --version | head -n 1
+          llvm-objcopy --version | head -n 1
+
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-native-metal-a640-${{ inputs.native_metal_ref }}-${{ hashFiles('device/patches/native-metal-a640-phase1.patch') }}
+          restore-keys: |
+            cargo-native-metal-a640-${{ inputs.native_metal_ref }}-
+            cargo-native-metal-a640-
+
+      - name: Cache Mesa arm64e compiler static archives (85fda3b36405)
+        id: cache-mesa
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: unixnu/build/mesa-tu-macos27
+          key: mesa-tu-macos27-85fda3b36405-${{ runner.arch }}-${{ hashFiles('unixnu/scripts/data/adreno-compiler-inputs.json', 'unixnu/scripts/build-turnip-darwin.py') }}
+
+      - name: Fetch pinned Mesa source (85fda3b36405) and apply recorded patches
+        working-directory: ${{ env.UNIXNU_DIR }}
+        run: |
+          python3 - <<'PY'
+          import json, os, shutil, subprocess, time
+          from pathlib import Path
+
+          root = Path(os.environ['UNIXNU_DIR'])
+          pins = json.loads((root / 'scripts/data/adreno-compiler-inputs.json').read_text())
+          mesa = pins['mesa']
+          work = root / '.cache/mesa-work'
+          work.parent.mkdir(parents=True, exist_ok=True)
+          if work.exists():
+              shutil.rmtree(work)
+
+          # Try fast Chromium mirror first (matches build-native-metal-plugin.py), fall back to freedesktop.org
+          urls = [u for u in (mesa.get('mirror'), mesa.get('repository')) if u]
+          for idx, url in enumerate(urls):
+              try:
+                  print(f'Fetching Mesa {mesa["commit"]} from {url} ...', flush=True)
+                  work.mkdir(parents=True, exist_ok=True)
+                  subprocess.run(['git', 'init', '-q', str(work)], check=True)
+                  subprocess.run(['git', '-C', str(work), 'fetch', '--depth=1', url, mesa['commit']], check=True)
+                  subprocess.run(['git', '-C', str(work), 'checkout', '--detach', 'FETCH_HEAD'], check=True)
+                  break
+              except subprocess.CalledProcessError as exc:
+                  shutil.rmtree(work, ignore_errors=True)
+                  if idx == len(urls) - 1:
+                      raise SystemExit(f'Failed to fetch Mesa: {exc}')
+                  print(f'Fetch from {url} failed ({exc}); retrying next URL...', flush=True)
+
+          head = subprocess.check_output(['git', '-C', str(work), 'rev-parse', 'HEAD'], text=True).strip()
+          if head != mesa['commit']:
+              raise SystemExit(f'Mesa HEAD mismatch: {head} != {mesa["commit"]}')
+
+          for rel in pins['patches']:
+              subprocess.run(['git', '-C', str(work), 'apply', str(root / rel)], check=True)
+          print(f'Prepared Mesa {head} with {len(pins["patches"])} recorded patches', flush=True)
+          PY
+
+          # If Mesa build cache hit on the same workspace path, advance cached output timestamps past freshly cloned mesa-work
+          if [ "${{ steps.cache-mesa.outputs.cache-hit }}" = "true" ] && [ -f "$UNIXNU_DIR/build/mesa-tu-macos27/build.ninja" ]; then
+            if grep -qF "$UNIXNU_DIR" "$UNIXNU_DIR/build/mesa-tu-macos27/build.ninja"; then
+              echo "Mesa cache hit: refreshing timestamps in build/mesa-tu-macos27 to avoid unnecessary ninja rebuild"
+              touch "$UNIXNU_DIR/build/mesa-tu-macos27/build.ninja"
+              sleep 1
+              find "$UNIXNU_DIR/build/mesa-tu-macos27" -type f ! -name build.ninja -exec touch {} +
+            else
+              echo "Mesa cache workspace path mismatch; cleaning build.ninja to reconfigure"
+              rm -rf "$UNIXNU_DIR/build/mesa-tu-macos27"
+            fi
+          fi
+
+      - name: Build and 4K-sign NativeAdrenoMetal.bundle (NativeMetal A640, macos27)
+        working-directory: ${{ env.UNIXNU_DIR }}
+        run: |
+          python3 scripts/build-native-metal-plugin.py \
+            --target macos27 \
+            --source "$NATIVEMETAL_DIR" \
+            --out "$UNIXNU_DIR/build/native-metal-plugin-macos27/NativeAdrenoMetal.bundle" \
+            --pagesize "$PAGESIZE" \
+            --no-seed-cache
+
+      - name: Verify bundle, codesign, otool -L, and SHA-256
+        working-directory: ${{ env.UNIXNU_DIR }}
+        run: |
+          set -euo pipefail
+          out="$UNIXNU_DIR/build/native-metal-plugin-macos27"
+          bundle="$out/NativeAdrenoMetal.bundle"
+          exe="$bundle/Contents/MacOS/NativeAdrenoMetal"
+          receipt="$out/bundle-receipt.json"
+
+          test -d "$bundle"
+          test -f "$exe"
+          test -f "$receipt"
+
+          echo "=== lipo -info ==="
+          lipo -info "$exe"
+          echo "=== otool -L ==="
+          otool -L "$exe"
+          echo "=== codesign --verify ==="
+          codesign --verify --strict "$bundle"
+          echo "=== codesign -dvv ==="
+          codesign -dvv "$bundle" 2>&1
+          echo "=== codesign --display --verbose=4 ==="
+          codesign --display --verbose=4 "$bundle" 2>&1 | grep -E '^(Identifier|Format|CodeDirectory|CDHash|Page size)='
+          echo "=== shasum -a 256 ==="
+          shasum -a 256 "$exe"
+          echo "=== bundle-receipt.json ==="
+          cat "$receipt"
+
+      - name: Package native-metal-a640-macos27.tar.gz
+        working-directory: ${{ env.UNIXNU_DIR }}
+        run: |
+          set -euo pipefail
+          out="$UNIXNU_DIR/build/native-metal-plugin-macos27"
+          stage="$RUNNER_TEMP/native-metal-a640-macos27"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp -a "$out/NativeAdrenoMetal.bundle" "$stage/"
+          cp -a "$out/bundle-receipt.json" "$stage/"
+          tar -czf "$RUNNER_TEMP/native-metal-a640-macos27.tar.gz" -C "$RUNNER_TEMP" native-metal-a640-macos27
+          ls -lh "$RUNNER_TEMP/native-metal-a640-macos27.tar.gz"
+          shasum -a 256 "$RUNNER_TEMP/native-metal-a640-macos27.tar.gz"
+
+      - name: Upload artifact (native-metal-a640-macos27)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-metal-a640-macos27
+          path: ${{ runner.temp }}/native-metal-a640-macos27.tar.gz
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention_days }}
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-metal-a640-macos27-logs
+          path: |
+            ${{ env.UNIXNU_DIR }}/build/mesa-tu-macos27/meson-logs/meson-log.txt
+            ${{ env.UNIXNU_DIR }}/build/native-metal-v2-work/NativeAdrenoMetal.map
+          if-no-files-found: ignore
+          retention-days: 7
